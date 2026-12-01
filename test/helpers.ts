@@ -36,7 +36,7 @@ export async function localShell(asset = 'local-test', port?: number) {
   const binding = await terminal.create(
     socket,
     'fixture',
-    `printf 'Connecting to tester@127.0.0.1(local) ...\\n'; exec env PS1=${shellQuote('[tester@local ~]$ ')} bash --noprofile --norc -i`,
+    `printf 'Connecting to tester@127.0.0.1(local) ...\\n'; exec env HOME=${shellQuote(root)} PS1=${shellQuote('[tester@local ~]$ ')} bash --noprofile --norc -i`,
   );
   await eventually(
     () => terminal.capture(binding),

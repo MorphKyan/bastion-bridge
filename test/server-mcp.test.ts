@@ -1,13 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
+import fs from 'node:fs';
+import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startServer } from '../src/server.js';
 import { Store } from '../src/core/store.js';
-import { localFixture } from './helpers.js';
+import { eventually, localFixture } from './helpers.js';
 import { rpc, stopDaemon } from '../src/client.js';
 
 const exec = promisify(execFile);
@@ -108,6 +110,7 @@ test(
         'exec',
         'subshell_exec',
         'subshell_batch',
+        'file_transfer',
         'operation_wait',
         'operation_read',
       ].sort(),
@@ -120,6 +123,73 @@ test(
       });
       assert.equal(((await old.json()) as any).error.code, 'UNKNOWN_ACTION');
     }
+    const localPath = path.join(f.root, 'mcp-source');
+    const remotePath = path.join(f.root, 'mcp-target');
+    fs.writeFileSync(localPath, 'through MCP');
+    const progress: number[] = [];
+    const transfer = await client.callTool(
+      {
+        name: 'file_transfer',
+        arguments: { asset: '127.0.0.1', direction: 'upload', localPath, remotePath },
+      },
+      undefined,
+      { timeout: 600_000, onprogress: (event) => progress.push(event.progress) },
+    );
+    assert.equal(transfer.isError, undefined);
+    assert.equal((transfer.structuredContent as any).result.status, 'completed');
+    assert.equal(fs.readFileSync(remotePath, 'utf8'), 'through MCP');
+    assert.equal(progress.at(-1), 11);
+    assert.equal((await rpc('list', {}, 'CLI-test', f.store))[0].lease, undefined);
+    const cancelledArgs = {
+      asset: '127.0.0.1',
+      direction: 'download',
+      localPath: path.join(f.root, 'mcp-cancelled-target'),
+      remotePath: path.join(f.root, 'mcp-cancelled-source'),
+      requestId: 'mcp-cancelled',
+    };
+    fs.writeFileSync(cancelledArgs.remotePath, Buffer.alloc(8 * 1024 * 1024, 42));
+    const cancel = new AbortController();
+    await assert.rejects(
+      client.callTool({ name: 'file_transfer', arguments: cancelledArgs }, undefined, {
+        timeout: 600_000,
+        signal: cancel.signal,
+        onprogress: (event) => {
+          if (event.progress >= 4 * 1024 * 1024) cancel.abort();
+        },
+      }),
+    );
+    await eventually(
+      () => rpc('list', {}, 'CLI-test', f.store),
+      (sessions) => !sessions[0].lease,
+    );
+    const cancelled = await client.callTool({ name: 'file_transfer', arguments: cancelledArgs });
+    const cancelledResult = (cancelled.structuredContent as any).result;
+    assert.equal(cancelledResult.status, 'interrupted');
+    assert.equal(cancelledResult.checkpointBytes, 4 * 1024 * 1024);
+    const resumed = await client.callTool(
+      {
+        name: 'file_transfer',
+        arguments: {
+          ...cancelledArgs,
+          requestId: 'mcp-resume',
+          resumeTransferId: cancelledResult.transferId,
+        },
+      },
+      undefined,
+      { timeout: 600_000 },
+    );
+    assert.equal((resumed.structuredContent as any).result.status, 'completed');
+    assert.equal((resumed.structuredContent as any).result.resumedFrom, 4 * 1024 * 1024);
+    assert.equal(fs.statSync(cancelledArgs.localPath).size, 8 * 1024 * 1024);
+    const httpTransfer = await fetch(url + '/api/rpc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'file_transfer',
+        args: { asset: '127.0.0.1', direction: 'upload', localPath, remotePath },
+      }),
+    });
+    assert.equal(((await httpTransfer.json()) as any).error.code, 'UNKNOWN_ACTION');
     const result = await client.callTool({
       name: 'subshell_exec',
       arguments: {

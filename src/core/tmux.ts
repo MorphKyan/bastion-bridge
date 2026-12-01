@@ -20,6 +20,7 @@ export interface Terminal {
   exists(binding: Binding): Promise<boolean>;
   capture(binding: Binding): Promise<string>;
   send(binding: Binding, text: string, options?: SendOptions): Promise<void>;
+  pasteTransfer?(binding: Binding, text: string): Promise<void>;
   key(binding: Binding, key: string): Promise<void>;
   resize(binding: Binding, cols: number, rows: number): Promise<void>;
   close(binding: Binding): Promise<void>;
@@ -100,6 +101,35 @@ export class Tmux implements Terminal {
       throw error;
     }
     if (submit) await this.key(b, 'Enter');
+  }
+  async pasteTransfer(b: Binding, text: string) {
+    const buffer = `aiterm-transfer-${randomUUID()}`;
+    await new Promise<void>((resolve, reject) => {
+      const fail = () => reject(new ToolError('TERMINAL_ERROR', 'Cannot send transfer input.'));
+      const child = spawn(
+        'tmux',
+        [
+          '-L',
+          b.socket,
+          'load-buffer',
+          '-b',
+          buffer,
+          '-',
+          ';',
+          'paste-buffer',
+          '-dr',
+          '-b',
+          buffer,
+          '-t',
+          b.pane,
+        ],
+        { stdio: ['pipe', 'ignore', 'ignore'] },
+      );
+      child.once('error', fail);
+      child.once('close', (code) => (code === 0 ? resolve() : fail()));
+      child.stdin.on('error', fail);
+      child.stdin.end(text);
+    });
   }
   async key(b: Binding, key: string) {
     const keys: Record<string, string> = {

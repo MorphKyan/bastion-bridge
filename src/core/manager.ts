@@ -18,6 +18,17 @@ import { ToolError, accountNamePattern, identifierPattern } from '../shared.js';
 import { Store, configSchema } from './store.js';
 import { Tmux, type Terminal, type TerminalBridge, scanHost, saveTrustedKeys } from './tmux.js';
 import { CommandFrame, makeCommand, cleanOutput, shellQuote, OutputCleaner } from './framing.js';
+import {
+  TransferPeer,
+  launchTransfer,
+  relayTransfer,
+  transferIdleMs,
+  transferTotalMs,
+  type TransferArgs,
+  type TransferOptions,
+  type TransferRecord,
+  type TransferResult,
+} from './transfer.js';
 import { Redactor, redact } from './redactor.js';
 
 const MAX_OUTPUT = 64 * 1024 * 1024;
@@ -44,6 +55,15 @@ type Job = {
   autoLease: boolean;
   ending: boolean;
 };
+type TransferJob = {
+  record: TransferRecord;
+  direction: TransferArgs['direction'];
+  controller: AbortController;
+  peer: TransferPeer;
+  token: string;
+  done: Promise<TransferResult>;
+  listeners: Set<NonNullable<TransferOptions['progress']>>;
+};
 type Session = {
   asset: string;
   status: SessionStatus;
@@ -54,6 +74,10 @@ type Session = {
   connectedUsername?: string;
   bridge?: TerminalBridge;
   activeJob?: Job;
+  activeTransfer?: TransferJob;
+  transferBlocked?: boolean;
+  transferRecovery?: TransferJob;
+  transferScreen?: string;
   output: string;
   cursor: number;
   fingerprint?: string;
@@ -70,6 +94,7 @@ type Session = {
 export class Manager extends EventEmitter {
   readonly sessions = new Map<string, Session>();
   readonly operations = new Map<string, Operation & { signature?: string; owner?: string }>();
+  private transfers = new Map<string, TransferRecord>();
   private commandBatches = new Map<string, { token: string; autoLease: boolean }>();
   readonly batches = new Map<string, Batch>();
   private queues = new Map<string, Promise<unknown>>();
@@ -77,6 +102,7 @@ export class Manager extends EventEmitter {
   private knownSecrets = new Set<string>();
   private timer: NodeJS.Timeout;
   private disposed = false;
+  private stoppingTransfers = false;
   private readonly runningPort: number;
   constructor(
     readonly store: Store,
@@ -94,11 +120,20 @@ export class Manager extends EventEmitter {
       }
       this.operations.set(o.id, o);
     }
+    for (const record of store.transfers()) {
+      if (record.result.status === 'running') {
+        record.result.status = 'unknown';
+        record.result.code = 'DAEMON_RESTARTED';
+        store.saveTransfer(record);
+      }
+      this.transfers.set(record.result.transferId, record);
+    }
     this.timer = setInterval(() => void this.expire(), 1000);
     this.timer.unref();
   }
   private newSession(asset: string): Session {
     const previous = this.sessions.get(asset);
+    if (previous) this.stopTransfer(previous, 'TERMINAL_LOST');
     if (previous?.inspectTimer) clearTimeout(previous.inspectTimer);
     if (previous?.loginTimer) clearTimeout(previous.loginTimer);
     const s: Session = {
@@ -127,11 +162,15 @@ export class Manager extends EventEmitter {
   private safe(s: Session, text: string) {
     return redact(text, this.secrets(s));
   }
+  private stopTransfer(s: Session, code: string) {
+    s.activeTransfer?.controller.abort(new ToolError(code, '文件传输已中断。'));
+  }
   private change(s?: Session) {
     this.emit('change', s ? this.view(s) : undefined);
   }
   private view(s: Session, ip = this.asset(s.asset).ip): SessionView {
     const { token: _token, ...lease } = s.lease ?? ({} as Lease);
+    const transfer = s.activeTransfer;
     return {
       asset: s.asset,
       ip,
@@ -140,7 +179,17 @@ export class Manager extends EventEmitter {
       accounts: s.accounts,
       connectedUsername: s.connectedUsername,
       lease: s.lease ? lease : undefined,
-      activeOperation: s.activeJob?.operation.id,
+      activeOperation: s.activeJob?.operation.id ?? s.activeTransfer?.record.result.transferId,
+      transfer:
+        s.transferBlocked || (transfer && s.status === 'recovering')
+          ? { phase: 'recovering' }
+          : transfer
+            ? {
+                phase: transfer.direction,
+                confirmedBytes: transfer.record.result.confirmedBytes,
+                totalBytes: transfer.record.result.totalBytes,
+              }
+            : undefined,
       fingerprint: s.fingerprint,
     };
   }
@@ -191,6 +240,12 @@ export class Manager extends EventEmitter {
     s.bridge = bridge;
     bridge.on('data', (text: string) => {
       if (this.disposed || this.sessions.get(s.asset) !== s || s.bridge !== bridge) return;
+      if (s.activeTransfer) {
+        s.activeTransfer.peer.push(text);
+        return;
+      }
+      s.transferRecovery?.peer.push(text);
+      if (s.transferBlocked) return;
       s.activeJob?.frame.push(text);
       if (terminalVisible(s.status)) {
         const safe = s.redactor.push(text);
@@ -207,6 +262,10 @@ export class Manager extends EventEmitter {
       if (this.disposed || this.sessions.get(s.asset) !== s || s.bridge !== bridge) return;
       s.bridge = undefined;
       bridge.close();
+      if (s.activeTransfer) {
+        this.stopTransfer(s, 'BRIDGE_LOST');
+        return;
+      }
       if (s.activeJob) this.endAbnormally(s, 'unknown', '终端输出连接中断，不能确认结果。');
       s.lease = undefined;
       this.setStatus(s, 'needs_attention', '终端输出连接中断，请确认或重连。');
@@ -264,6 +323,9 @@ export class Manager extends EventEmitter {
       if (!this.store.config().assets.some((a) => a.name === b.asset)) continue;
       const s = this.newSession(b.asset);
       s.binding = b;
+      s.transferBlocked = [...this.transfers.values()].some(
+        (record) => record.asset === s.asset && record.terminalUnconfirmed,
+      );
       if (!(await this.terminal.exists(b))) {
         s.binding = undefined;
         s.status = 'disconnected';
@@ -273,6 +335,7 @@ export class Manager extends EventEmitter {
         await this.connectBridge(s);
         const screen = await this.terminal.capture(b);
         if (this.isIdle(s, screen)) {
+          this.clearTransferQuarantine(s);
           s.status = 'ready';
           s.connectedUsername = this.promptUser(screen);
         } else {
@@ -375,6 +438,8 @@ export class Manager extends EventEmitter {
       this.sessions.get(s.asset) !== s ||
       !s.binding ||
       s.inspectRunning ||
+      s.activeTransfer ||
+      s.transferBlocked ||
       s.status === 'needs_attention' ||
       s.status === 'recovering'
     )
@@ -390,7 +455,9 @@ export class Manager extends EventEmitter {
         this.sessions.get(s.asset) !== s ||
         s.binding !== binding ||
         s.bridge !== bridge ||
-        s.activeJob !== job
+        s.activeJob !== job ||
+        s.activeTransfer ||
+        s.transferBlocked
       )
         return;
       const tail = screen.trimEnd();
@@ -618,7 +685,12 @@ export class Manager extends EventEmitter {
     return this.locked(name, async () => {
       const s = this.session(name);
       this.checkLease(s, token);
-      if (s.activeJob || !s.binding || !this.isIdle(s, await this.terminal.capture(s.binding)))
+      if (
+        s.activeJob ||
+        s.activeTransfer ||
+        !s.binding ||
+        !this.isIdle(s, await this.terminal.capture(s.binding))
+      )
         throw new ToolError('TERMINAL_BUSY', '请先结束操作，或中断后再释放。');
       s.lease = undefined;
       this.change(s);
@@ -626,13 +698,23 @@ export class Manager extends EventEmitter {
     });
   }
   async takeover(name: string, owner: string) {
-    return this.locked(name, async () => {
-      const s = this.session(name);
-      if (!s.binding || !terminalVisible(s.status))
-        throw new ToolError('NOT_READY', '该会话尚未进入可操作终端。');
-      if (!s.bridge) await this.connectBridge(s);
-      return { lease: this.grant(s, owner, 'human'), session: this.view(s) };
-    });
+    while (true) {
+      const result = await this.locked(name, async () => {
+        const s = this.session(name);
+        if (!s.binding || !terminalVisible(s.status))
+          throw new ToolError('NOT_READY', '该会话尚未进入可操作终端。');
+        if (s.activeTransfer) {
+          this.stopTransfer(s, 'TAKEOVER');
+          return { done: s.activeTransfer.done };
+        }
+        if (s.transferBlocked)
+          throw new ToolError('TERMINAL_BUSY', '请先确认文件传输已退出并返回命令提示符。');
+        if (!s.bridge) await this.connectBridge(s);
+        return { lease: this.grant(s, owner, 'human'), session: this.view(s) };
+      });
+      if (!result.done) return result;
+      await result.done;
+    }
   }
   async send(name: string, token: string, text: string, submit = false) {
     if (text === '\x03' && !submit) return this.key(name, token, 'Ctrl-C');
@@ -643,6 +725,8 @@ export class Manager extends EventEmitter {
       const lease = this.checkLease(s, token);
       if (!s.binding || !['ready', 'needs_attention'].includes(s.status))
         throw new ToolError('NOT_READY', '终端当前不可输入。');
+      if (s.activeTransfer || s.transferBlocked)
+        throw new ToolError('OPERATION_RUNNING', '文件传输正在运行或等待终端恢复。');
       if (s.activeJob && lease.kind !== 'human')
         throw new ToolError('OPERATION_RUNNING', '请等待或中断当前命令。');
       await this.terminal.send(s.binding, text, { submit });
@@ -654,6 +738,8 @@ export class Manager extends EventEmitter {
     return this.locked(name, async () => {
       const s = this.session(name);
       const lease = this.checkLease(s, token);
+      if (s.activeTransfer || s.transferBlocked)
+        throw new ToolError('OPERATION_RUNNING', '文件传输正在运行或等待终端恢复。');
       if (s.activeJob && lease.kind !== 'human' && key !== 'Ctrl-C')
         throw new ToolError('OPERATION_RUNNING', '当前命令运行中，只允许中断。');
       await this.terminal.key(s.binding!, key);
@@ -676,7 +762,9 @@ export class Manager extends EventEmitter {
   async snapshot(name: string): Promise<string> {
     const s = this.session(name);
     if (!s.binding || !terminalVisible(s.status)) return s.message ?? '等待连接';
-    return this.safe(s, await this.terminal.capture(s.binding));
+    if (s.activeTransfer || s.transferBlocked) return s.transferScreen ?? '';
+    const screen = await this.terminal.capture(s.binding);
+    return s.activeTransfer || s.transferBlocked ? (s.transferScreen ?? '') : this.safe(s, screen);
   }
   read(name: string, token: string, cursor?: number) {
     const s = this.session(name);
@@ -693,10 +781,16 @@ export class Manager extends EventEmitter {
   async confirm(name: string) {
     return this.locked(name, async () => {
       const s = this.session(name);
-      if (!s.binding || !this.isIdle(s, await this.terminal.capture(s.binding)))
+      if (
+        s.activeTransfer ||
+        (s.transferRecovery && s.bridge) ||
+        !s.binding ||
+        !this.isIdle(s, await this.terminal.capture(s.binding))
+      )
         throw new ToolError('TERMINAL_BUSY', '请先让终端返回配置用户名的命令提示符。');
       if (s.activeJob) this.endAbnormally(s, 'unknown', '人工确认终端可用，但此前结果无法确认。');
       if (!s.bridge) await this.connectBridge(s);
+      this.clearTransferQuarantine(s);
       s.lease = undefined;
       this.setStatus(s, 'ready');
       return this.view(s);
@@ -809,7 +903,8 @@ export class Manager extends EventEmitter {
         if (s.lease) throw new ToolError('SESSION_BUSY', '会话正在被使用。', this.view(s).lease);
         token = this.grant(s, owner, 'agent').token;
       }
-      if (s.activeJob) throw new ToolError('OPERATION_RUNNING', '会话已有命令运行中。');
+      if (s.activeJob || s.activeTransfer)
+        throw new ToolError('OPERATION_RUNNING', '会话已有命令运行中。');
       if (!this.isIdle(s, await this.terminal.capture(s.binding!))) {
         if (!args.leaseToken) s.lease = undefined;
         this.setStatus(s, 'needs_attention', '终端尚有未完成操作。');
@@ -1122,6 +1217,292 @@ export class Manager extends EventEmitter {
       this.change(s);
     }
   }
+  private clearTransferQuarantine(s: Session) {
+    s.transferBlocked = false;
+    s.transferRecovery = undefined;
+    s.transferScreen = undefined;
+    for (const record of this.transfers.values()) {
+      if (record.asset !== s.asset || !record.terminalUnconfirmed) continue;
+      record.terminalUnconfirmed = false;
+      this.store.saveTransfer(record);
+    }
+  }
+
+  async transfer(args: TransferArgs, owner: string, options: TransferOptions = {}) {
+    const assets = this.store.config().assets;
+    const matches = assets.filter((a) => a.ip === args.asset);
+    const named = assets.find((a) => a.name === args.asset);
+    if (!named && matches.length > 1)
+      throw new ToolError('AMBIGUOUS_ASSET', '同一 IP 有多条资产记录，请指定资产名。');
+    const configured = named ?? matches[0];
+    if (!configured) throw new ToolError('UNKNOWN_ASSET', '未找到配置的资产。');
+    const name = configured.name;
+    const signature = createHash('sha256')
+      .update(
+        JSON.stringify([
+          name,
+          configured.ip,
+          configured.bastion,
+          configured.username,
+          args.direction,
+          args.localPath,
+          args.remotePath,
+        ]),
+      )
+      .digest('hex');
+    const startedAt = Date.now();
+    const admitted = await this.locked('$transfer:' + name, async () => {
+      options.signal?.throwIfAborted();
+      if (this.disposed || this.stoppingTransfers)
+        throw new ToolError('DAEMON_STOPPED', '后台已停止。');
+      const replay = args.requestId
+        ? [...this.transfers.values()].find(
+            (record) => record.asset === name && record.requests.includes(args.requestId!),
+          )
+        : undefined;
+      const previous = args.resumeTransferId
+        ? this.transfers.get(args.resumeTransferId)
+        : undefined;
+      if (args.resumeTransferId && !previous)
+        throw new ToolError('UNKNOWN_TRANSFER', '未找到续传记录。');
+      const record = replay || previous;
+      if (record && (record.signature !== signature || (previous && previous !== record)))
+        throw new ToolError('REQUEST_CONFLICT', '文件传输路径、资产或方向与原请求不同。');
+      const current = this.sessions.get(name)?.activeTransfer;
+      if (record && current?.record === record) return { job: current, created: false };
+      if (record && (replay || record.result.status === 'completed'))
+        return { result: { ...record.result } };
+
+      const acquired = await this.acquire(
+        name,
+        owner,
+        args.direction === 'upload' ? '上传文件' : '下载文件',
+      );
+      if (!acquired.lease) return { result: acquired };
+      const token = acquired.lease.token;
+      const s = this.session(name);
+      try {
+        return await this.locked(name, async () => {
+          options.signal?.throwIfAborted();
+          if (this.stoppingTransfers) throw new ToolError('DAEMON_STOPPED', '后台已停止。');
+          this.checkLease(s, token, 'agent', false);
+          if (
+            !s.binding ||
+            !s.bridge ||
+            s.status !== 'ready' ||
+            (args.direction === 'download' && !this.terminal.pasteTransfer)
+          )
+            throw new ToolError('NOT_READY', '终端不支持文件传输或尚未就绪。');
+          if (record && record.account !== s.connectedUsername)
+            throw new ToolError('REQUEST_CONFLICT', '远端登录账号与原请求不同。');
+          const next: TransferRecord = record ?? {
+            asset: name,
+            account: s.connectedUsername,
+            signature,
+            requests: [],
+            commitPending: false,
+            terminalUnconfirmed: false,
+            result: {
+              transferId: randomUUID(),
+              status: 'running',
+              targetPath: args.direction === 'upload' ? args.remotePath : args.localPath,
+              confirmedBytes: 0,
+              checkpointBytes: 0,
+              resumedFrom: 0,
+              totalBytes: null,
+              sha256: null,
+              elapsedMs: 0,
+            },
+          };
+          this.checkLease(s, token, 'agent', false);
+          if (args.requestId) next.requests.push(args.requestId);
+          next.result.status = 'running';
+          next.result.code = undefined;
+          next.terminalUnconfirmed = true;
+          this.store.saveTransfer(next);
+          this.transfers.set(next.result.transferId, next);
+          const controller = new AbortController();
+          const activity = () => idle.refresh();
+          const peer = new TransferPeer(controller.signal, activity, (text) =>
+            this.locked(name, () =>
+              args.direction === 'upload'
+                ? this.terminal.send(
+                    this.transferBinding(s, job),
+                    Buffer.from(text).toString('base64'),
+                    { submit: true },
+                  )
+                : this.terminal.pasteTransfer!(this.transferBinding(s, job), String(text)),
+            ),
+          );
+          const idle = setTimeout(
+            () => this.stopTransferIfCurrent(s, job, 'NO_PROGRESS'),
+            transferIdleMs,
+          );
+          const total = setTimeout(
+            () => this.stopTransferIfCurrent(s, job, 'TRANSFER_TIMEOUT'),
+            Math.max(1, startedAt + transferTotalMs - Date.now()),
+          );
+          const job: TransferJob = {
+            record: next,
+            direction: args.direction,
+            controller,
+            peer,
+            token,
+            done: null!,
+            listeners: new Set(),
+          };
+          if (options.progress) job.listeners.add(options.progress);
+          s.activeTransfer = job;
+          this.change(s);
+          job.done = this.runTransfer(s, job, args, startedAt, activity).finally(() => {
+            clearTimeout(idle);
+            clearTimeout(total);
+          });
+          return { job, created: true };
+        });
+      } catch (error) {
+        await this.locked(name, async () => {
+          if (s.lease?.token === token) {
+            s.lease = undefined;
+            this.change(s);
+          }
+        });
+        throw error;
+      }
+    });
+    if (!admitted.job) return admitted.result;
+    const { job, created } = admitted;
+    if (!created && options.progress) job.listeners.add(options.progress);
+    const cancel = () => {
+      if (created) job.controller.abort(new ToolError('CANCELLED', '文件传输已取消。'));
+      if (options.progress) job.listeners.delete(options.progress);
+    };
+    options.signal?.addEventListener('abort', cancel, { once: true });
+    if (options.signal?.aborted) cancel();
+    try {
+      return await job.done;
+    } finally {
+      options.signal?.removeEventListener('abort', cancel);
+      if (options.progress) job.listeners.delete(options.progress);
+    }
+  }
+
+  private stopTransferIfCurrent(s: Session, job: TransferJob, code: string) {
+    if (s.activeTransfer === job) this.stopTransfer(s, code);
+  }
+
+  private transferBinding(s: Session, job: TransferJob, touch = true) {
+    job.controller.signal.throwIfAborted();
+    this.checkLease(s, job.token, 'agent', touch);
+    if (
+      this.sessions.get(s.asset) !== s ||
+      s.activeTransfer !== job ||
+      !s.binding ||
+      !s.bridge ||
+      this.disposed
+    )
+      throw new ToolError('TERMINAL_LOST', '终端连接已变化。');
+    if (job.peer.exited) throw new ToolError('REMOTE_HELPER_EXITED', '文件传输进程已退出。');
+    return s.binding;
+  }
+
+  private async runTransfer(
+    s: Session,
+    job: TransferJob,
+    args: TransferArgs,
+    startedAt: number,
+    activity: () => void,
+  ) {
+    const { record, peer, controller, token } = job;
+    const { result } = record;
+    const save = () => this.store.saveTransfer(record);
+    const progress = () => {
+      result.elapsedMs = Date.now() - startedAt;
+      for (const listener of job.listeners) listener({ ...result });
+      this.change(s);
+    };
+    let submitted = false;
+    try {
+      progress();
+      await this.locked(s.asset, async () => {
+        const binding = this.transferBinding(s, job, false);
+        s.transferScreen = this.safe(s, await this.terminal.capture(binding));
+        this.transferBinding(s, job);
+        submitted = true;
+        await this.terminal.send(binding, launchTransfer(peer, args.direction === 'upload'), {
+          submit: true,
+        });
+      });
+      await relayTransfer(args, record, peer, controller.signal, activity, save, progress);
+      result.status = 'completed';
+    } catch (error) {
+      const aborted = controller.signal.aborted;
+      const cause = aborted ? controller.signal.reason : error;
+      result.code = cause instanceof ToolError ? cause.code : 'TRANSFER_FAILED';
+      result.status = record.commitPending
+        ? 'unknown'
+        : aborted || result.code === 'LEASE_INVALID'
+          ? 'interrupted'
+          : 'failed';
+    } finally {
+      await this.locked(s.asset, async () => {
+        if (s.activeTransfer !== job) return;
+        const current = this.sessions.get(s.asset) === s;
+        let idle = !submitted;
+        try {
+          if (submitted && current && s.binding && !this.disposed) this.setStatus(s, 'recovering');
+          if (
+            submitted &&
+            current &&
+            s.binding &&
+            s.bridge &&
+            s.lease?.token === token &&
+            !this.disposed
+          ) {
+            if (!peer.exited) {
+              if (result.status === 'completed' && args.direction === 'upload') {
+                await this.terminal.key(s.binding, 'Enter');
+              } else if (result.status !== 'completed') {
+                await delay(100);
+                if (!peer.exited && !this.disposed) await this.terminal.key(s.binding, 'Ctrl-C');
+              }
+            }
+            for (let i = 0; i < 60; i++) {
+              if (peer.exited && this.isIdle(s, await this.terminal.capture(s.binding))) {
+                idle = true;
+                break;
+              }
+              await delay(100);
+            }
+          }
+        } catch {
+          idle = false;
+        }
+        record.terminalUnconfirmed = !idle && Boolean(s.binding);
+        s.activeTransfer = undefined;
+        s.transferBlocked = record.terminalUnconfirmed;
+        s.transferRecovery = current && record.terminalUnconfirmed ? job : undefined;
+        if (!s.transferBlocked) s.transferScreen = undefined;
+        if (s.lease?.token === token) s.lease = undefined;
+        result.elapsedMs = Date.now() - startedAt;
+        save();
+        if (current && s.binding && !this.disposed) {
+          this.setStatus(s, idle ? 'ready' : s.bridge ? 'recovering' : 'needs_attention');
+        }
+      });
+    }
+    return { ...result };
+  }
+
+  async stopTransfers() {
+    this.stoppingTransfers = true;
+    const jobs = [...this.sessions.values()].flatMap((s) => {
+      this.stopTransfer(s, 'DAEMON_STOPPED');
+      return s.activeTransfer ? [s.activeTransfer.done] : [];
+    });
+    await Promise.allSettled(jobs);
+  }
+
   private async waitForPrompt(s: Session, attempts: number, interval: number) {
     for (let i = 0; i < attempts; i++) {
       if (s.binding && this.isIdle(s, await this.terminal.capture(s.binding))) return true;
@@ -1146,10 +1527,34 @@ export class Manager extends EventEmitter {
   }
   async expire() {
     for (const s of this.sessions.values()) {
+      const recovery = s.transferRecovery;
+      if (recovery?.peer.exited) {
+        await this.locked(s.asset, async () => {
+          if (
+            this.disposed ||
+            this.sessions.get(s.asset) !== s ||
+            s.transferRecovery !== recovery ||
+            !s.binding ||
+            !s.bridge
+          )
+            return;
+          try {
+            if (!this.isIdle(s, await this.terminal.capture(s.binding))) return;
+          } catch {
+            return;
+          }
+          this.clearTransferQuarantine(s);
+          this.setStatus(s, 'ready');
+        });
+      }
       const expired = s.lease;
       if (!expired || expired.expiresAt > Date.now()) continue;
       await this.locked(s.asset, async () => {
         if (s.lease?.token !== expired.token || s.lease.expiresAt > Date.now()) return;
+        if (s.activeTransfer) {
+          this.stopTransfer(s, 'LEASE_EXPIRED');
+          return;
+        }
         s.lease = undefined;
         if (!s.binding) return;
         try {
@@ -1169,6 +1574,7 @@ export class Manager extends EventEmitter {
       if (s.loginTimer) clearTimeout(s.loginTimer);
       s.inspectTimer = undefined;
       s.loginTimer = undefined;
+      this.stopTransfer(s, 'SESSION_CLOSED');
       s.bridge?.close();
       s.bridge = undefined;
       if (s.binding) {
@@ -1178,6 +1584,7 @@ export class Manager extends EventEmitter {
       }
       this.endAbnormally(s, 'unknown', '连接被人工关闭。');
       s.binding = undefined;
+      this.clearTransferQuarantine(s);
       s.lease = undefined;
       this.setStatus(s, 'disconnected');
       this.saveBindings();
@@ -1419,6 +1826,7 @@ export class Manager extends EventEmitter {
     this.disposed = true;
     clearInterval(this.timer);
     for (const s of this.sessions.values()) {
+      this.stopTransfer(s, 'DAEMON_STOPPED');
       if (s.inspectTimer) clearTimeout(s.inspectTimer);
       if (s.loginTimer) clearTimeout(s.loginTimer);
       this.endAbnormally(s, 'unknown', '后台停止，SSH 保留；操作结果需重新确认。');

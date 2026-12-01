@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import type { TransferRecord } from './transfer.js';
 import type { Config, Binding, Operation } from '../shared.js';
 import { ToolError, accountNamePattern, identifierPattern } from '../shared.js';
 
@@ -75,7 +76,7 @@ export class Store {
           process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local/state'),
           'bastion-bridge',
         );
-    for (const dir of [this.configDir, this.stateDir, this.operationDir]) {
+    for (const dir of [this.configDir, this.stateDir, this.operationDir, this.transferDir]) {
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       fs.chmodSync(dir, 0o700);
     }
@@ -88,6 +89,19 @@ export class Store {
   get operationDir() {
     return path.join(this.stateDir, 'operations');
   }
+  get transferDir() {
+    return path.join(this.stateDir, 'transfers');
+  }
+  saveTransfer(record: TransferRecord) {
+    this.write(path.join(this.transferDir, `${record.result.transferId}.json`), record, true);
+  }
+  transfers(): TransferRecord[] {
+    return fs
+      .readdirSync(this.transferDir)
+      .filter((file) => /^[a-f0-9-]+\.json$/.test(file))
+      .map((file) => this.read<TransferRecord | null>(path.join(this.transferDir, file), null))
+      .filter((record) => record !== null);
+  }
   get knownHostsPath() {
     return path.join(this.configDir, 'known_hosts');
   }
@@ -99,12 +113,20 @@ export class Store {
       throw new ToolError('STORE_INVALID', 'A private state file is invalid; inspect it locally.');
     }
   }
-  private write(file: string, value: unknown) {
+  private write(file: string, value: unknown, durable = false) {
     const tmp = `${file}.${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flush: durable });
       fs.renameSync(tmp, file);
       fs.chmodSync(file, 0o600);
+      if (durable) {
+        const dir = fs.openSync(path.dirname(file), 'r');
+        try {
+          fs.fsyncSync(dir);
+        } finally {
+          fs.closeSync(dir);
+        }
+      }
     } finally {
       try {
         fs.unlinkSync(tmp);

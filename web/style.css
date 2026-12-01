@@ -298,6 +298,17 @@ h1 {
   height: clamp(340px, 55dvh, 800px);
   padding: 6px;
 }
+.transfer-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #e7efed;
+  color: #275447;
+  font-size: 12px;
+}
 .terminal-footer {
   display: flex;
   align-items: center;

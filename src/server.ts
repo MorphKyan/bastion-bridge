@@ -63,19 +63,23 @@ export async function startServer(store = new Store()) {
     }
   };
   const unix = http.createServer(async (req, res) => {
-    if (req.method !== 'POST' || req.url !== '/rpc') {
+    if (req.method !== 'POST' || !['/rpc', '/transfer'].includes(req.url ?? '')) {
       res.writeHead(404);
       res.end();
       return;
     }
     let data = '';
-    for await (const chunk of req) {
-      data += chunk;
-      if (data.length > 1024 * 1024) {
-        res.writeHead(413);
-        res.end();
-        return;
+    try {
+      for await (const chunk of req) {
+        data += chunk;
+        if (data.length > 1024 * 1024) {
+          res.writeHead(413);
+          res.end();
+          return;
+        }
       }
+    } catch {
+      return;
     }
     let body: any;
     try {
@@ -83,6 +87,36 @@ export async function startServer(store = new Store()) {
     } catch {
       res.writeHead(400);
       res.end(JSON.stringify(errorResult(null)));
+      return;
+    }
+    if (req.url === '/transfer') {
+      const controller = new AbortController();
+      res.on('close', () => {
+        if (!res.writableEnded) controller.abort();
+      });
+      res.setHeader('Content-Type', 'application/x-ndjson');
+      const send = (value: unknown) => {
+        if (res.destroyed) return;
+        if (res.writableLength > 128 * 1024) res.destroy();
+        else res.write(JSON.stringify(value) + '\n');
+      };
+      try {
+        if (closing) throw new ToolError('DAEMON_STOPPED', '后台正在停止。');
+        const args = actions.file_transfer.parse(body?.args);
+        const result = await manager.transfer(
+          args,
+          typeof body.owner === 'string' ? body.owner : 'Agent',
+          {
+            signal: controller.signal,
+            progress: (result) => send({ progress: result }),
+          },
+        );
+        send({ ok: true, result });
+      } catch (error) {
+        send(errorResult(error));
+      } finally {
+        res.end();
+      }
       return;
     }
     if (body?.action === 'shutdown') {
@@ -160,7 +194,9 @@ export async function startServer(store = new Store()) {
     let leaseToken: string | undefined;
     let renewAfter = 0;
     let awaitingPong = false;
-    let wasVisible = terminalVisible(manager.list().find((s) => s.asset === asset)?.status);
+    const initial = manager.list().find((s) => s.asset === asset);
+    let wasVisible = terminalVisible(initial?.status);
+    let wasTransferring = Boolean(initial?.transfer);
     const send = (value: unknown) => {
       if (socket.readyState === 1) socket.send(JSON.stringify(value));
     };
@@ -179,10 +215,12 @@ export async function startServer(store = new Store()) {
     const stateChanged = (session?: SessionView) => {
       if (session?.asset !== asset) return;
       const nowVisible = terminalVisible(session.status);
-      if (nowVisible !== wasVisible) {
-        wasVisible = nowVisible;
+      const transferring = Boolean(session.transfer);
+      if (nowVisible !== wasVisible || (wasTransferring && !transferring)) {
         void sendSnapshot().catch(() => {});
       }
+      wasVisible = nowVisible;
+      wasTransferring = transferring;
     };
     manager.on('change', stateChanged);
     void sendSnapshot().catch(() => {});
@@ -290,6 +328,7 @@ export async function startServer(store = new Store()) {
     closing = true;
     clearInterval(keepalive);
     if (broadcastTimer) clearTimeout(broadcastTimer);
+    await manager.stopTransfers();
     manager.dispose();
     for (const res of clients) res.end();
     clients.clear();

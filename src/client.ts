@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { transferTotalMs, type TransferOptions } from './core/transfer.js';
 import { Store } from './core/store.js';
 import { ToolError } from './shared.js';
 
@@ -39,6 +40,54 @@ export function rpc(
     req.on('error', () => reject(new ToolError('DAEMON_UNAVAILABLE', '后台未运行。')));
     req.setTimeout(70000, () => req.destroy());
     req.end(JSON.stringify({ action, args, owner }));
+  });
+}
+export function transferRpc(
+  args: unknown,
+  owner: string,
+  options: TransferOptions = {},
+  store = new Store(),
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        socketPath: store.socketPath,
+        path: '/transfer',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: options.signal,
+      },
+      (res) => {
+        let pending = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => {
+          try {
+            pending += chunk;
+            let newline: number;
+            while ((newline = pending.indexOf('\n')) !== -1) {
+              const message = JSON.parse(pending.slice(0, newline));
+              pending = pending.slice(newline + 1);
+              if (message.progress) options.progress?.(message.progress);
+              else if (message.ok) resolve(message.result);
+              else
+                reject(
+                  new ToolError(message.error.code, message.error.message, message.error.details),
+                );
+            }
+          } catch (error) {
+            reject(error);
+            req.destroy();
+          }
+        });
+        res.on('error', reject);
+        res.on('end', () =>
+          reject(new ToolError('TRANSFER_CONNECTION_LOST', '文件传输回执连接中断。')),
+        );
+      },
+    );
+    req.on('error', reject);
+    req.setTimeout(transferTotalMs + 15_000, () => req.destroy());
+    req.end(JSON.stringify({ args, owner }));
   });
 }
 export async function ensureDaemon() {

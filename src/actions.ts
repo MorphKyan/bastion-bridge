@@ -6,6 +6,11 @@ const token = z.string().uuid();
 const waitMs = z.number().int().min(0).max(60000).optional();
 const requestId = z.string().min(1).max(200).optional();
 const lease = { asset, leaseToken: token };
+const filePath = z
+  .string()
+  .max(4096)
+  .regex(/^\/(?!$)[^\x00]*$/)
+  .refine((value) => !value.endsWith('/'));
 const command = z.string().min(1).max(65536);
 const execution = {
   asset,
@@ -61,6 +66,14 @@ export const actions = {
     commands: z.array(command).min(1).max(100),
     stopOnError: z.boolean().optional(),
   }),
+  file_transfer: z.object({
+    asset: z.union([asset, z.ipv4()]),
+    direction: z.enum(['upload', 'download']),
+    localPath: filePath,
+    remotePath: filePath,
+    requestId,
+    resumeTransferId: token.optional(),
+  }),
   operation_wait: z.object({ operationId: token, waitMs, leaseToken: token.optional() }),
   operation_read: z.object({
     operationId: token,
@@ -91,6 +104,8 @@ export const agentActions = {
     '高级：每条命令在独立 Bash 子 Shell 中执行，继承当前目录和已导出的环境；cwd 及环境修改只影响本条命令。自动申请/释放占用，也可传已有 leaseToken。使用稳定 requestId 去重；running 时保存操作 ID 和 leaseToken，用 operation_wait 等待。',
   subshell_batch:
     '高级：在同一个占用下顺序执行 commands，每条使用独立子 shell，默认遇非零退出码停止。一次返回各步骤结果；整批默认等待 30 秒。running 时返回批量操作 ID 和 leaseToken，使用 operation_wait 续期并等待整批完成。稳定 requestId 防止重试重新执行。',
+  file_transfer:
+    '双向传输单个普通文件，两端使用绝对路径。自动占用终端，等待最终结果，默认拒绝覆盖。中断后用 resumeTransferId 续传。客户端超时至少设为 10 分钟。',
   operation_wait:
     '等待某次命令完成，直接返回结果；最长等待 60 秒。运行中请传 leaseToken 续期。不会重新执行命令。',
   operation_read:

@@ -293,9 +293,10 @@ function App() {
     };
   }, [result?.id, result?.status, result?.leaseToken]);
   const current = state?.sessions.find((s) => s.asset === asset);
+  const transfer = current?.transfer;
   const configAsset = state?.config.assets.find((a) => a.name === asset);
   const bastion = state?.config.bastions.find((b) => b.id === configAsset?.bastion);
-  const token = tokens[asset];
+  const token = transfer ? undefined : tokens[asset];
   async function perform(fn: () => Promise<any>) {
     setBusy(true);
     setNotice('');
@@ -639,12 +640,29 @@ function App() {
               />
             )}
           </div>
+          {transfer && (
+            <div className="transfer-status" role="status">
+              <span>
+                {transfer.phase === 'upload'
+                  ? '正在上传'
+                  : transfer.phase === 'download'
+                    ? '正在下载'
+                    : '正在等待 Shell 恢复'}
+              </span>
+              {transfer.phase !== 'recovering' && transfer.totalBytes !== null && (
+                <span>
+                  {transfer.confirmedBytes.toLocaleString()} /{' '}
+                  {transfer.totalBytes.toLocaleString()} 字节
+                </span>
+              )}
+            </div>
+          )}
           <div className="terminal-footer">
             <span>
               {current?.lease
                 ? `占用到期 ${new Date(current.lease.expiresAt).toLocaleTimeString()}`
                 : '当前无占用'}
-              {current?.activeOperation ? ' · 命令运行中' : ''}
+              {current?.activeOperation && !transfer ? ' · 命令运行中' : ''}
             </span>
             <div>
               <button
@@ -671,6 +689,7 @@ function App() {
             </div>
             <textarea
               aria-label="命令"
+              readOnly={Boolean(transfer)}
               value={command}
               onChange={(e) => setCommand(e.target.value)}
               placeholder="输入前台命令，例如 hostname 或 tail -n 30 /path/to/log"
@@ -679,6 +698,7 @@ function App() {
             <div className="command-controls">
               <input
                 aria-label="工作目录"
+                readOnly={Boolean(transfer)}
                 value={cwd}
                 onChange={(e) => setCwd(e.target.value)}
                 placeholder={subshell ? '工作目录（仅本次有效）' : '工作目录（修改后持续保留）'}
@@ -686,7 +706,11 @@ function App() {
               <button
                 className="primary"
                 disabled={
-                  busy || !command.trim() || current?.status !== 'ready' || (!subshell && !token)
+                  busy ||
+                  Boolean(transfer) ||
+                  !command.trim() ||
+                  current?.status !== 'ready' ||
+                  (!subshell && !token)
                 }
                 onClick={run}
               >
