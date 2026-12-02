@@ -71,45 +71,47 @@ export function ConfigEditor({
             <fieldset key={index}>
               <legend>堡垒机 {index + 1}</legend>
               <div className="config-grid">
-                {(['id', 'name', 'host', 'port', 'username', 'fingerprint'] as const).map(
-                  (field) => (
-                    <label key={field}>
+                {(
+                  ['id', 'name', 'host', 'port', 'username', 'fingerprint', 'portalUrl'] as const
+                ).map((field) => (
+                  <label key={field}>
+                    {
                       {
-                        {
-                          id: '标识',
-                          name: '显示名称',
-                          host: '主机地址',
-                          port: 'SSH 端口',
-                          username: '登录用户名',
-                          fingerprint: 'SSH 指纹（可选）',
-                        }[field]
+                        id: '标识',
+                        name: '显示名称',
+                        host: '主机地址',
+                        port: 'SSH 端口',
+                        username: '登录用户名',
+                        fingerprint: 'SSH 指纹（可选）',
+                        portalUrl: '门户地址（可选，默认 https://主机/shterm）',
+                      }[field]
+                    }
+                    <input
+                      required={field !== 'fingerprint' && field !== 'portalUrl'}
+                      type={field === 'port' ? 'number' : 'text'}
+                      min={field === 'port' ? 1 : undefined}
+                      max={field === 'port' ? 65535 : undefined}
+                      placeholder={field === 'portalUrl' ? 'https://域名/shterm' : undefined}
+                      value={bastion[field] ?? ''}
+                      onChange={(event) =>
+                        setConfig({
+                          ...config,
+                          bastions: config.bastions.map((b, i) =>
+                            i === index
+                              ? {
+                                  ...b,
+                                  [field]:
+                                    field === 'port'
+                                      ? Number(event.target.value)
+                                      : event.target.value || undefined,
+                                }
+                              : b,
+                          ),
+                        })
                       }
-                      <input
-                        required={field !== 'fingerprint'}
-                        type={field === 'port' ? 'number' : 'text'}
-                        min={field === 'port' ? 1 : undefined}
-                        max={field === 'port' ? 65535 : undefined}
-                        value={bastion[field] ?? ''}
-                        onChange={(event) =>
-                          setConfig({
-                            ...config,
-                            bastions: config.bastions.map((b, i) =>
-                              i === index
-                                ? {
-                                    ...b,
-                                    [field]:
-                                      field === 'port'
-                                        ? Number(event.target.value)
-                                        : event.target.value || undefined,
-                                  }
-                                : b,
-                            ),
-                          })
-                        }
-                      />
-                    </label>
-                  ),
-                )}
+                    />
+                  </label>
+                ))}
               </div>
               <button
                 type="button"

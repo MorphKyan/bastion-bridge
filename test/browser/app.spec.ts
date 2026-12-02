@@ -360,3 +360,15 @@ test('transfer status survives refresh and asset switching and clears when the S
     await f.cleanup();
   }
 });
+
+test('portal status opens the login form without exposing a saved password', async ({ page }) => {
+  await page.goto('/');
+  const chip = page.locator('header').getByRole('button', { name: '门户未登录' });
+  await expect(chip).toBeVisible();
+  await chip.click();
+  const modal = page.locator('.modal');
+  await expect(modal.getByRole('heading', { name: '门户登录' })).toBeVisible();
+  await expect(modal.getByLabel('门户用户名')).toHaveValue('tester');
+  await expect(modal.getByLabel('门户密码')).toHaveValue('');
+  await expect(modal.getByRole('button', { name: '登录门户' })).toBeVisible();
+});

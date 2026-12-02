@@ -5,26 +5,19 @@ import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { shellQuote } from './framing.js';
 import { ToolError } from '../shared.js';
+import type { ActionArgs } from '../actions.js';
 
 const KiB = 1024;
 const checkpointSize = 4096 * KiB;
 export const transferIdleMs = 60_000;
 export const transferTotalMs = 540_000;
-const launcher = fs.readFileSync(new URL('./transfer-launcher.py', import.meta.url), 'utf8');
+const launcherPath = fileURLToPath(new URL('./transfer-launcher.py', import.meta.url));
 const workerPath = fileURLToPath(new URL('./transfer-worker.py', import.meta.url));
 const worker = fs.readFileSync(workerPath);
 const version = createHash('sha256').update(worker).digest('hex');
-const bootstrap = deflateSync(launcher).toString('base64');
+const bootstrap = deflateSync(fs.readFileSync(launcherPath)).toString('base64');
 const digest = /^[a-f0-9]{64}$/;
 
-export interface TransferArgs {
-  asset: string;
-  direction: 'upload' | 'download';
-  localPath: string;
-  remotePath: string;
-  requestId?: string;
-  resumeTransferId?: string;
-}
 export interface TransferResult {
   transferId: string;
   status: 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
@@ -53,7 +46,7 @@ export interface TransferOptions {
 type Frame = Record<string, unknown> & { type: string };
 type Write = (text: string | Buffer) => Promise<void>;
 
-export const transferPrefix = '\x1bP+AITERM1:';
+const transferPrefix = '\x1bP+AITERM1:';
 const transferEnd = '\x1b\\';
 
 function protocol(condition: unknown): asserts condition {
@@ -214,7 +207,7 @@ export function launchTransfer(peer: TransferPeer, upload: boolean) {
 }
 
 export async function relayTransfer(
-  args: TransferArgs,
+  args: ActionArgs<'file_transfer'>,
   record: TransferRecord,
   remote: TransferPeer,
   signal: AbortSignal,
@@ -226,18 +219,9 @@ export async function relayTransfer(
   const upload = args.direction === 'upload';
   const batchSize = (upload ? 45 : 1024) * KiB;
   const nonce = randomUUID().replaceAll('-', '');
-  const localChild = spawn(
-    'python3',
-    [
-      '-I',
-      '-u',
-      fileURLToPath(new URL('./transfer-launcher.py', import.meta.url)),
-      nonce,
-      version,
-      workerPath,
-    ],
-    { stdio: ['pipe', 'pipe', 'ignore'] },
-  );
+  const localChild = spawn('python3', ['-I', '-u', launcherPath, nonce, version, workerPath], {
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
   const closed = new Promise<void>((resolve) => localChild.once('close', () => resolve()));
   const local = new TransferPeer(
     signal,

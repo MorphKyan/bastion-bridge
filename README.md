@@ -32,6 +32,7 @@ node dist/cli.js start
 2. 点击“连接 / 复用”，提交本次验证码；账号菜单无法自动匹配时人工选择。首次连接须核实 SSH 指纹。
 3. 默认只读监控；点击“接管”撤销旧 Agent 令牌后输入命令，回到 Shell 提示符后“释放”。命令面板也需先接管。
 4. 多资产可“串行登录”；失败可重试、跳过或取消，成功连接保留。
+5. 顶部状态栏单独维护门户会话。点击“门户未登录”填写门户用户名与密码（留空时使用已保存的门户密码），提交短信验证码后即可供 MCP 的 `sftp` 使用；状态栏会显示待验证码、已登录或已过期。
 
 “导入已有连接”发现默认 `bastion-bridge` socket 的终端；其他 socket 用 CLI `import`。导入前核实目标资产，导入保留 SSH。“确认终端可复用”仅在已回到配置的 Shell 提示符时恢复待确认终端。
 
@@ -73,7 +74,7 @@ node dist/cli.js renew example-asset --lease LEASE_TOKEN
 }
 ```
 
-工具：`list`、`acquire`、`exec`、`renew`、`release`、`send`、`read`、`key`、`operation_wait`、`operation_read`、`subshell_exec`、`subshell_batch`、`file_transfer`。需要验证码时返回状态和网页地址。升级后重启后台及 MCP 客户端刷新接口；后台停止保留 SSH，未完成操作标为未知，旧令牌失效。网络断开或本机重启后需重新登录。
+工具：`list`、`acquire`、`exec`、`renew`、`release`、`send`、`read`、`key`、`operation_wait`、`operation_read`、`subshell_exec`、`subshell_batch`、`file_transfer`、`sftp`。需要验证码时返回状态和网页地址。升级后重启后台及 MCP 客户端刷新接口；后台停止保留 SSH，未完成操作标为未知，旧令牌失效。网络断开或本机重启后需重新登录。
 
 `list` 返回每个配置资产的名称（`asset`）、IP（`ip`）、登录状态和占用信息；尚未连接的资产也包含 IP。
 
@@ -87,6 +88,27 @@ node dist/cli.js renew example-asset --lease LEASE_TOKEN
 - 接收端每 4 MiB 及最后一段保存一个检查点。恢复从 `resumedFrom` 继续。收到 `unknown` 时，恢复会先检查原 ID 对应的提交记录。目标已经提交时返回原文件的结果。
 - 接收端使用目标目录内的 `.part` 文件和私有记录。校验完成后原子发布，已存在的目标会被拒绝。目标模式为 `0600 | (源模式 & 0111)`。
 - 终端下方的状态栏显示正在上传、正在下载或正在等待 Shell 恢复。获得总大小后显示已确认字节数和总大小。网页接管先取消传输，再等待对应的退出帧和 Shell 提示符。
+
+### MCP 门户 SFTP
+
+`sftp` 通过门户签发的 SFTP 直连通道操作目标机，不占用终端，也不需要 AccessClient。先在网页顶部登录门户（门户密码需单独输入或使用已保存的门户密码，另需短信验证码）；门户会话保存在本机私有目录，过期后状态栏会提示重新登录，工具返回 `PORTAL_LOGIN_REQUIRED`。
+
+门户默认使用 `https://<堡垒机地址>/shterm`。若门户证书只签发给域名，或网页入口与管理地址不同，在“系统配置”中把该堡垒机的“门户地址”改为 `https://门户域名/shterm`；地址与证书不匹配时工具返回 `PORTAL_TLS_MISMATCH`。门户域名会自动加入 `NO_PROXY` 直连访问，避免被环境中的 `HTTPS_PROXY` 拦截。
+
+参数：`asset`（配置 IP 或资产名）、`action`（`upload`、`download`、`list`、`stat`、`mkdir`、`remove`、`rename`）、`remotePath`、`localPath`、`newPath`、`account`、`overwrite`。`upload`/`download` 需要两端路径；`list`/`stat` 只读；`mkdir`/`remove`/`rename` 修改远端。默认拒绝覆盖，覆盖需传 `overwrite=true`。账号默认取资产配置的 `username`，门户列出多个账号时用 `account` 指定。
+
+后台调用门户 `deviceAccess/accessUrl` 取得一次性凭据，再用本机 OpenSSH 的 `sftp` 子进程连接堡垒机的 SFTP 子系统，直接落在目标机。同一资产复用一条常驻 `sftp` 会话并串行执行操作，空闲 120 秒后关闭；会话断开或空闲关闭后，下一次操作重新取一次凭据并重连。单条命令失败只返回该次操作的错误，不自动重试。
+
+SFTP 复用终端已确认的主机指纹：连接前用 `ssh-keyscan` 扫描门户返回的主机，与配置中的指纹比对后写入 `known_hosts`；未确认指纹返回 `SFTP_HOST_KEY_UNVERIFIED`，连接期指纹不符返回 `SFTP_HOST_KEY_MISMATCH`。密码只通过 `SSH_ASKPASS` 环境变量传给 OpenSSH，不出现在命令行和批量脚本里。需要本机安装 `openssh-client`。
+
+`remotePath`/`localPath` 不允许包含通配符 `* ? [ ]`（`sftp` 会自行展开），也不允许换行。下载先写入目标目录内的私有临时文件，完成后原子发布。SFTP 上传和重命名在操作前检查远端目标是否存在，同一目标被其他客户端并发写入时仍可能覆盖。进度按开始和完成两个节点上报。会话中途断开时返回 `SFTP_SESSION_LOST`；上传结果未知，需核实远端文件后再重试。
+
+## 代码结构
+
+- `src/core/manager.ts` 管理 tmux 会话、占用、命令回执和终端传输。
+- `src/core/portal-files.ts` 管理门户登录和 SFTP 会话，门户协议和 OpenSSH 进程分别在 `portal.ts` 和 `sftp.ts`。
+- `src/server.ts` 提供本机 HTTP 和 Unix socket 服务。CLI 与 MCP 共用 `src/client.ts`，网页终端 WebSocket 在 `src/web-terminal.ts`。
+- `web/` 按终端、命令面板、门户对话框和配置表单组织界面。
 
 ## 开发与验证
 

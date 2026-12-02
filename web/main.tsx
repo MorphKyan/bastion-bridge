@@ -1,19 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Terminal } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
-import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import { ConfigEditor } from './config-editor';
 import { ToolError } from '../src/shared';
-import type {
-  Config,
-  SessionView,
-  Batch,
-  Operation,
-  OperationResult,
-  Binding,
-} from '../src/shared';
+import { call } from './rpc';
+import { WebTerminal } from './web-terminal';
+import { PortalDialog } from './portal-dialog';
+import { CommandPanel } from './command-panel';
+import { labels } from './status-labels';
+import type { Config, SessionView, Batch, Operation, Binding, PortalState } from '../src/shared';
 
 type State = {
   config: Config;
@@ -21,160 +16,15 @@ type State = {
   batches: Batch[];
   credentials: Record<string, boolean>;
   operations: Operation[];
+  portal: Record<string, PortalState>;
+  portalCredentials: Record<string, boolean>;
 };
-const labels: Record<string, string> = {
-  connecting: '连接中',
-  needs_host_verification: '核实主机',
-  needs_password: '需要密码',
-  waiting_code: '等待验证码',
-  needs_username: '选择账号',
-  ready: '已连接',
-  recovering: '中断确认中',
-  needs_attention: '待人工处理',
-  target_closed: '目标连接结束',
-  disconnected: '未连接',
-  error: '连接失败',
-  running: '执行中',
-  completed: '已完成',
-  interrupted: '已中断',
-  unknown: '结果未知',
-  paused: '已暂停',
-  cancelled: '已取消',
+const portalLabels: Record<PortalState['status'], string> = {
+  logged_out: '门户未登录',
+  awaiting_code: '门户待验证码',
+  logged_in: '门户已登录',
+  expired: '门户已过期',
 };
-async function call(action: string, args: unknown = {}): Promise<any> {
-  const response = await fetch('/api/rpc', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action, args, owner: '网页用户' }),
-  });
-  const result = await response.json();
-  if (!result.ok) throw new ToolError(result.error.code, result.error.message);
-  return result.result;
-}
-function WebTerminal({
-  asset,
-  token,
-  report,
-  onConnection,
-}: {
-  asset: string;
-  token?: string;
-  report: (message: string) => void;
-  onConnection: (online: boolean) => void;
-}) {
-  const mount = useRef<HTMLDivElement>(null);
-  const tokenRef = useRef(token);
-  tokenRef.current = token;
-  const syncInputRef = useRef<() => void>(undefined);
-  useEffect(() => {
-    syncInputRef.current?.();
-  }, [token]);
-  useEffect(() => {
-    const terminal = new Terminal({
-      fontSize: 13,
-      fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", monospace',
-      cursorBlink: true,
-      scrollback: 5000,
-      theme: {
-        background: '#101821',
-        foreground: '#d7e0e9',
-        cursor: '#78d6bd',
-        selectionBackground: '#35536b',
-      },
-    });
-    const fit = new FitAddon();
-    terminal.loadAddon(fit);
-    terminal.open(mount.current!);
-    fit.fit();
-    const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/terminal/${encodeURIComponent(asset)}`;
-    let socket: WebSocket | undefined;
-    let retry: number | undefined;
-    const resize = () => {
-      fit.fit();
-      if (socket?.readyState === WebSocket.OPEN && tokenRef.current)
-        socket.send(
-          JSON.stringify({
-            type: 'resize',
-            leaseToken: tokenRef.current,
-            cols: terminal.cols,
-            rows: terminal.rows,
-          }),
-        );
-    };
-    const syncInput = () => {
-      terminal.options.disableStdin = socket?.readyState !== WebSocket.OPEN || !tokenRef.current;
-      if (socket?.readyState === WebSocket.OPEN)
-        socket.send(JSON.stringify({ type: 'lease', leaseToken: tokenRef.current ?? null }));
-      resize();
-    };
-    syncInputRef.current = syncInput;
-    const connect = () => {
-      if (socket && socket.readyState < WebSocket.CLOSING) return;
-      clearTimeout(retry);
-      const connection = new WebSocket(url);
-      socket = connection;
-      onConnection(false);
-      syncInput();
-      connection.onopen = () => {
-        if (socket !== connection) return;
-        syncInput();
-        onConnection(true);
-      };
-      connection.onmessage = (event) => {
-        if (socket !== connection) return;
-        const message = JSON.parse(event.data);
-        if (message.type === 'snapshot') {
-          terminal.reset();
-          terminal.write(message.text.replace(/\n\s*$/, '').replace(/\r?\n/g, '\r\n'));
-        }
-        if (message.type === 'output')
-          terminal.write(message.text, () => {
-            if (socket === connection && connection.readyState === WebSocket.OPEN)
-              connection.send(
-                JSON.stringify({
-                  type: 'ack',
-                  bytes: new TextEncoder().encode(message.text).length,
-                }),
-              );
-          });
-        if (message.type === 'error') report(message.message);
-      };
-      connection.onclose = () => {
-        if (socket !== connection) return;
-        syncInput();
-        onConnection(false);
-        retry = window.setTimeout(connect, 1000);
-      };
-    };
-    const resume = () => {
-      if (!document.hidden) connect();
-    };
-    connect();
-    document.addEventListener('visibilitychange', resume);
-    window.addEventListener('pageshow', resume);
-    window.addEventListener('online', resume);
-    const subscription = terminal.onData((text) => {
-      if (socket?.readyState === WebSocket.OPEN && tokenRef.current)
-        socket.send(JSON.stringify({ type: 'input', text, leaseToken: tokenRef.current }));
-    });
-    const observer = new ResizeObserver(resize);
-    observer.observe(mount.current!);
-    return () => {
-      document.removeEventListener('visibilitychange', resume);
-      window.removeEventListener('pageshow', resume);
-      window.removeEventListener('online', resume);
-      clearTimeout(retry);
-      syncInputRef.current = undefined;
-      observer.disconnect();
-      subscription.dispose();
-      const connection = socket;
-      socket = undefined;
-      connection?.close();
-      terminal.dispose();
-    };
-  }, [asset]);
-  return <div className="terminal-container" ref={mount} data-testid="terminal" />;
-}
 function App() {
   const [state, setState] = useState<State>();
   const [asset, setAsset] = useState(new URLSearchParams(location.search).get('asset') ?? '');
@@ -183,7 +33,7 @@ function App() {
   const [notice, setNotice] = useState('');
   const [online, setOnline] = useState(true);
   const [terminalOnline, setTerminalOnline] = useState(false);
-  const [modal, setModal] = useState<'credentials' | 'config' | 'import' | undefined>();
+  const [modal, setModal] = useState<'credentials' | 'config' | 'import' | 'portal' | undefined>();
   const [configIndex, setConfigIndex] = useState<number>();
   const [configInitial, setConfigInitial] = useState<Config>();
   const [closeRequest, setCloseRequest] = useState(0);
@@ -194,10 +44,6 @@ function App() {
   const [remember, setRemember] = useState(true);
   const [discovered, setDiscovered] = useState<Binding[]>([]);
   const [importIndex, setImportIndex] = useState(0);
-  const [command, setCommand] = useState('');
-  const [cwd, setCwd] = useState('');
-  const [subshell, setSubshell] = useState(false);
-  const [result, setResult] = useState<OperationResult>();
   const batchRef = useRef('');
   const activeBatch = state?.batches.find((b) => b.status === 'running' || b.status === 'paused');
   const leaseSeconds = state?.config.leaseSeconds ?? 300;
@@ -259,45 +105,16 @@ function App() {
       window.removeEventListener('online', resume);
     };
   }, [tokens, leaseSeconds]);
-  useEffect(() => {
-    if (result?.status !== 'running') return;
-    let active = true;
-    let waiting = false;
-    const timer = setInterval(() => {
-      if (waiting) return;
-      waiting = true;
-      void call('operation_wait', {
-        operationId: result.id,
-        waitMs: 0,
-        leaseToken: result.leaseToken,
-      })
-        .then((next) => {
-          if (active) setResult((r) => (r?.id === result.id && r.status === 'running' ? next : r));
-        })
-        .catch((e) => {
-          if (!active) return;
-          setNotice(e.message);
-          setResult((r) =>
-            r?.id === result.id && r.status === 'running'
-              ? { ...r, status: 'unknown', message: e.message }
-              : r,
-          );
-        })
-        .finally(() => {
-          waiting = false;
-        });
-    }, 2000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [result?.id, result?.status, result?.leaseToken]);
   const current = state?.sessions.find((s) => s.asset === asset);
   const transfer = current?.transfer;
   const configAsset = state?.config.assets.find((a) => a.name === asset);
   const bastion = state?.config.bastions.find((b) => b.id === configAsset?.bastion);
+  const portalBastion = state?.config.bastions.find(
+    (b) => b.id === (configAsset?.bastion ?? state?.config.bastions[0]?.id),
+  );
+  const portal = portalBastion ? state?.portal?.[portalBastion.id] : undefined;
   const token = transfer ? undefined : tokens[asset];
-  async function perform(fn: () => Promise<any>) {
+  async function perform<T>(fn: () => Promise<T>) {
     setBusy(true);
     setNotice('');
     try {
@@ -339,20 +156,6 @@ function App() {
     setRemember(Boolean(bastion && state?.credentials[bastion.id]));
     setModal('credentials');
   }
-  async function run() {
-    const response = await perform(() =>
-      call(subshell ? 'subshell_exec' : 'exec', {
-        asset,
-        command,
-        cwd: cwd || undefined,
-        leaseToken: token,
-        requestId: crypto.randomUUID(),
-        waitMs: 30000,
-      }),
-    );
-    if (response?.id) setResult(response);
-    else if (response) setNotice(`需要人工完成连接：${labels[response.status] ?? response.status}`);
-  }
   if (!state) return <main className="loading">正在连接本机会话后台…</main>;
   return (
     <div className="app">
@@ -366,6 +169,17 @@ function App() {
             <span className={`dot ${online ? 'on' : ''}`} />
             {online ? '在线' : '重连中'}
           </span>
+          {portalBastion && (
+            <button
+              type="button"
+              className={`portal-status ${portal?.status ?? 'logged_out'}`}
+              onClick={() => setModal('portal')}
+              title={portal?.message ?? `${portalBastion.name} 门户会话`}
+            >
+              <span className={`dot ${portal?.status === 'logged_in' ? 'on' : ''}`} />
+              <span className="portal-label">{portalLabels[portal?.status ?? 'logged_out']}</span>
+            </button>
+          )}
           <button onClick={() => openConfig()}>系统配置</button>
         </div>
       </header>
@@ -680,109 +494,16 @@ function App() {
               </button>
             </div>
           </div>
-          <section className="command-panel">
-            <div className="section-top">
-              <h2>执行命令并返回结果</h2>
-              <span>
-                {subshell ? '独立子 Shell · 环境修改仅本次有效' : '当前 Shell · 目录和环境持续保留'}
-              </span>
-            </div>
-            <textarea
-              aria-label="命令"
-              readOnly={Boolean(transfer)}
-              value={command}
-              onChange={(e) => setCommand(e.target.value)}
-              placeholder="输入前台命令，例如 hostname 或 tail -n 30 /path/to/log"
-              rows={3}
-            />
-            <div className="command-controls">
-              <input
-                aria-label="工作目录"
-                readOnly={Boolean(transfer)}
-                value={cwd}
-                onChange={(e) => setCwd(e.target.value)}
-                placeholder={subshell ? '工作目录（仅本次有效）' : '工作目录（修改后持续保留）'}
-              />
-              <button
-                className="primary"
-                disabled={
-                  busy ||
-                  Boolean(transfer) ||
-                  !command.trim() ||
-                  current?.status !== 'ready' ||
-                  (!subshell && !token)
-                }
-                onClick={run}
-              >
-                {busy ? '等待结果…' : '执行并获取结果'}
-              </button>
-            </div>
-            <details>
-              <summary>高级选项</summary>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={subshell}
-                  onChange={(e) => setSubshell(e.target.checked)}
-                />
-                独立子 Shell
-              </label>
-            </details>
-            {!subshell && !token && <p>请先接管终端取得占用，再执行命令。</p>}
-            {result && (
-              <div className="result">
-                <div>
-                  <strong>
-                    {labels[result.status]}
-                    {result.executionMode === 'session' && ' · 当前 Shell'}
-                    {result.executionMode === 'subshell' && ' · 独立子 Shell'}
-                    {result.exitCode !== null ? ` · 退出码 ${result.exitCode}` : ''}
-                  </strong>
-                  <small>{result.id}</small>
-                </div>
-                <pre>{result.output || '（暂无输出）'}</pre>
-                {result.message && <p>{result.message}</p>}
-                {result.truncated && (
-                  <button
-                    onClick={() =>
-                      perform(async () => {
-                        const next = await call('operation_read', {
-                          operationId: result.id,
-                          cursor: result.cursor,
-                        });
-                        setResult({ ...next, output: result.output + next.output });
-                      })
-                    }
-                  >
-                    读取后续输出
-                  </button>
-                )}
-                {result.outputDropped && (
-                  <p className="notice">本次输出超过 64 MiB 保存上限，后续内容未保存。</p>
-                )}
-              </div>
-            )}
-          </section>
-          <details className="history">
-            <summary>最近操作 ({state.operations.length})</summary>
-            {state.operations.map((o) => (
-              <button
-                key={o.id}
-                onClick={() =>
-                  perform(async () =>
-                    setResult(await call('operation_read', { operationId: o.id })),
-                  )
-                }
-              >
-                <span>{o.asset}</span>
-                <code>{o.command.slice(0, 100)}</code>
-                <span>
-                  {labels[o.status]}
-                  {o.exitCode !== null ? ` (${o.exitCode})` : ''}
-                </span>
-              </button>
-            ))}
-          </details>
+          <CommandPanel
+            asset={asset}
+            ready={current?.status === 'ready'}
+            transferring={Boolean(transfer)}
+            token={token}
+            busy={busy}
+            operations={state.operations}
+            perform={perform}
+            notice={setNotice}
+          />
           {state.batches
             .filter((b) => b.status === 'completed' || b.status === 'cancelled')
             .slice(-1)
@@ -824,7 +545,9 @@ function App() {
                     ? configIndex === undefined
                       ? '系统配置'
                       : '资产配置'
-                    : '导入已有 tmux 连接'}
+                    : modal === 'portal'
+                      ? '门户登录'
+                      : '导入已有 tmux 连接'}
               </h2>
               {modal !== 'config' && (
                 <button
@@ -900,6 +623,18 @@ function App() {
                   </button>
                 </div>
               </form>
+            )}
+            {modal === 'portal' && portalBastion && (
+              <PortalDialog
+                key={portalBastion.id}
+                bastion={portalBastion}
+                portal={portal}
+                saved={Boolean(state.portalCredentials[portalBastion.id])}
+                busy={busy}
+                perform={perform}
+                close={() => setModal(undefined)}
+                notice={setNotice}
+              />
             )}
             {modal === 'config' && (
               <ConfigEditor

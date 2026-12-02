@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { identifierPattern } from './shared.js';
+import { accountNamePattern, identifierPattern } from './shared.js';
 
 const asset = z.string().regex(identifierPattern);
 const token = z.string().uuid();
@@ -11,6 +11,11 @@ const filePath = z
   .max(4096)
   .regex(/^\/(?!$)[^\x00]*$/)
   .refine((value) => !value.endsWith('/'));
+const remoteFilePath = z
+  .string()
+  .max(4096)
+  .regex(/^\/[^\x00]*$/)
+  .refine((value) => value === '/' || !value.endsWith('/'));
 const command = z.string().min(1).max(65536);
 const execution = {
   asset,
@@ -74,6 +79,23 @@ export const actions = {
     requestId,
     resumeTransferId: token.optional(),
   }),
+  portal_login: z.object({
+    bastion: asset,
+    username: z.string().trim().min(1).max(200),
+    password: z.string().max(4096).optional(),
+    remember: z.boolean().optional(),
+  }),
+  portal_code: z.object({ bastion: asset, code: z.string().regex(/^[A-Za-z0-9-]{3,32}$/) }),
+  portal_logout: z.object({ bastion: asset }),
+  sftp: z.object({
+    asset: z.union([asset, z.ipv4()]),
+    action: z.enum(['upload', 'download', 'list', 'stat', 'mkdir', 'remove', 'rename']),
+    localPath: filePath.optional(),
+    remotePath: remoteFilePath,
+    newPath: remoteFilePath.optional(),
+    account: z.string().regex(accountNamePattern).max(100).optional(),
+    overwrite: z.boolean().optional(),
+  }),
   operation_wait: z.object({ operationId: token, waitMs, leaseToken: token.optional() }),
   operation_read: z.object({
     operationId: token,
@@ -89,6 +111,12 @@ export const actions = {
   batch_action: z.object({ id: token, action: z.enum(['retry', 'skip', 'cancel']) }),
 } as const;
 export type Action = keyof typeof actions;
+export type ActionArgs<A extends Action> = z.infer<(typeof actions)[A]>;
+export function isStreamAction(action: unknown): action is 'file_transfer' | 'sftp' {
+  return action === 'file_transfer' || action === 'sftp';
+}
+
+export type SftpArgs = ActionArgs<'sftp'>;
 export const agentActions = {
   list: '列出配置资产名称、IP、登录状态和占用者。不会读取终端内容。',
   acquire:
@@ -106,6 +134,7 @@ export const agentActions = {
     '高级：在同一个占用下顺序执行 commands，每条使用独立子 shell，默认遇非零退出码停止。一次返回各步骤结果；整批默认等待 30 秒。running 时返回批量操作 ID 和 leaseToken，使用 operation_wait 续期并等待整批完成。稳定 requestId 防止重试重新执行。',
   file_transfer:
     '双向传输单个普通文件，两端使用绝对路径。自动占用终端，等待最终结果，默认拒绝覆盖。中断后用 resumeTransferId 续传。客户端超时至少设为 10 分钟。',
+  sftp: '通过堡垒机门户的 SFTP 直连通道操作目标机文件，不占用终端。action=upload/download 需要 localPath 与 remotePath；list/stat 读取远端；mkdir/remove/rename 修改远端（rename 需 newPath）。默认拒绝覆盖，覆盖需 overwrite=true。路径必须是字面量，不支持通配符 * ? [ ]。同一资产复用常驻会话（空闲 120 秒关闭），失败不会自动重试。首次使用需在网页顶部登录门户并提交短信验证码；返回 PORTAL_LOGIN_REQUIRED 时先提示用户完成门户登录。',
   operation_wait:
     '等待某次命令完成，直接返回结果；最长等待 60 秒。运行中请传 leaseToken 续期。不会重新执行命令。',
   operation_read:

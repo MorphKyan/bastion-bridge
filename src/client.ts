@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { transferTotalMs, type TransferOptions } from './core/transfer.js';
+import { transferTotalMs, type TransferResult } from './core/transfer.js';
+import type { SftpProgress } from './core/sftp.js';
 import { Store } from './core/store.js';
 import { ToolError } from './shared.js';
 
@@ -24,6 +25,8 @@ export function rpc(
       },
       (res) => {
         let text = '';
+        res.setEncoding('utf8');
+        res.on('error', reject);
         res.on('data', (chunk) => (text += chunk));
         res.on('end', () => {
           try {
@@ -42,17 +45,22 @@ export function rpc(
     req.end(JSON.stringify({ action, args, owner }));
   });
 }
-export function transferRpc(
+interface StreamOptions {
+  signal?: AbortSignal;
+  progress?: (value: TransferResult | SftpProgress) => void;
+}
+export function streamRpc(
+  action: 'file_transfer' | 'sftp',
   args: unknown,
   owner: string,
-  options: TransferOptions = {},
+  options: StreamOptions = {},
   store = new Store(),
 ): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const req = http.request(
       {
         socketPath: store.socketPath,
-        path: '/transfer',
+        path: '/stream',
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: options.signal,
@@ -80,14 +88,14 @@ export function transferRpc(
           }
         });
         res.on('error', reject);
-        res.on('end', () =>
-          reject(new ToolError('TRANSFER_CONNECTION_LOST', '文件传输回执连接中断。')),
-        );
+        res.on('end', () => reject(new ToolError('STREAM_CONNECTION_LOST', '操作回执连接中断。')));
       },
     );
     req.on('error', reject);
-    req.setTimeout(transferTotalMs + 15_000, () => req.destroy());
-    req.end(JSON.stringify({ args, owner }));
+    req.setTimeout(action === 'file_transfer' ? transferTotalMs + 15_000 : 600_000, () =>
+      req.destroy(),
+    );
+    req.end(JSON.stringify({ action, args, owner }));
   });
 }
 export async function ensureDaemon() {

@@ -274,6 +274,11 @@ export function saveTrustedKeys(file: string, host: string, port: number, keys: 
     existing = fs.readFileSync(file, 'utf8');
   } catch {}
   const kept = existing.split('\n').filter((l) => l && l.split(/\s+/)[0] !== keyHost);
-  fs.writeFileSync(file, [...kept, keys.trim()].join('\n') + '\n', { mode: 0o600 });
-  fs.chmodSync(file, 0o600);
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temporary, [...kept, keys.trim()].join('\n') + '\n', { mode: 0o600 });
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }

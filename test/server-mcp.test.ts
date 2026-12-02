@@ -111,6 +111,7 @@ test(
         'subshell_exec',
         'subshell_batch',
         'file_transfer',
+        'sftp',
         'operation_wait',
         'operation_read',
       ].sort(),
@@ -190,6 +191,21 @@ test(
       }),
     });
     assert.equal(((await httpTransfer.json()) as any).error.code, 'UNKNOWN_ACTION');
+    const sftp = await client.callTool({
+      name: 'sftp',
+      arguments: { asset: '127.0.0.1', action: 'list', remotePath: '/' },
+    });
+    assert.equal(sftp.isError, true);
+    assert.match((sftp.content as { text: string }[])[0].text, /PORTAL_LOGIN_REQUIRED/);
+    const browserSftp = await fetch(url + '/api/rpc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'sftp',
+        args: { asset: '127.0.0.1', action: 'list', remotePath: '/' },
+      }),
+    });
+    assert.equal(((await browserSftp.json()) as any).error.code, 'UNKNOWN_ACTION');
     const result = await client.callTool({
       name: 'subshell_exec',
       arguments: {

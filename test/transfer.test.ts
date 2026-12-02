@@ -5,7 +5,10 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { eventually, localFixture } from './helpers.js';
-import type { TransferArgs, TransferResult } from '../src/core/transfer.js';
+import type { ActionArgs } from '../src/actions.js';
+import type { TransferResult } from '../src/core/transfer.js';
+
+type TransferArgs = ActionArgs<'file_transfer'>;
 
 const MiB = 1024 * 1024;
 const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex');

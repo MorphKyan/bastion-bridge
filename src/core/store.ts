@@ -4,8 +4,18 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { TransferRecord } from './transfer.js';
-import type { Config, Binding, Operation } from '../shared.js';
+import type { Asset, Config, Binding, Operation } from '../shared.js';
 import { ToolError, accountNamePattern, identifierPattern } from '../shared.js';
+
+export function findAsset(assets: Asset[], nameOrIp: string): Asset {
+  const named = assets.find((asset) => asset.name === nameOrIp);
+  if (named) return named;
+  const matches = assets.filter((asset) => asset.ip === nameOrIp);
+  if (matches.length > 1)
+    throw new ToolError('AMBIGUOUS_ASSET', '同一 IP 有多条资产记录，请指定资产名。');
+  if (!matches.length) throw new ToolError('UNKNOWN_ASSET', '未找到配置的资产。');
+  return matches[0];
+}
 
 const name = z.string().regex(identifierPattern);
 const username = z.string().regex(accountNamePattern);
@@ -29,6 +39,11 @@ export const configSchema = z
           .string()
           .regex(/^SHA256:[A-Za-z0-9+/]+$/)
           .optional(),
+        portalUrl: z
+          .string()
+          .max(300)
+          .regex(/^https?:\/\/[^\s]+$/i)
+          .optional(),
       }),
     ),
     assets: z.array(assetSchema),
@@ -51,6 +66,14 @@ export const configSchema = z
           ctx.addIssue({ code: 'custom', message: `Invalid prompt pattern for ${a.name}.` });
         }
     }
+    for (const b of c.bastions)
+      if (b.portalUrl)
+        try {
+          const url = new URL(b.portalUrl);
+          if (url.username || url.password) throw new TypeError();
+        } catch {
+          ctx.addIssue({ code: 'custom', message: `Invalid portal URL for ${b.id}.` });
+        }
     const keys = c.assets.map((a) => `${a.bastion}:${a.ip}:${a.username ?? ''}`);
     if (new Set(keys).size !== keys.length)
       ctx.addIssue({

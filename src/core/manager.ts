@@ -15,7 +15,11 @@ import type {
   ExecutionMode,
 } from '../shared.js';
 import { ToolError, accountNamePattern, identifierPattern } from '../shared.js';
-import { Store, configSchema } from './store.js';
+import { Store, configSchema, findAsset } from './store.js';
+import { PortalFiles } from './portal-files.js';
+import { KeyedQueue } from './queue.js';
+import type { ActionArgs, SftpArgs } from '../actions.js';
+import type { SftpOptions } from './sftp.js';
 import { Tmux, type Terminal, type TerminalBridge, scanHost, saveTrustedKeys } from './tmux.js';
 import { CommandFrame, makeCommand, cleanOutput, shellQuote, OutputCleaner } from './framing.js';
 import {
@@ -24,12 +28,13 @@ import {
   relayTransfer,
   transferIdleMs,
   transferTotalMs,
-  type TransferArgs,
   type TransferOptions,
   type TransferRecord,
   type TransferResult,
 } from './transfer.js';
 import { Redactor, redact } from './redactor.js';
+
+type TransferArgs = ActionArgs<'file_transfer'>;
 
 const MAX_OUTPUT = 64 * 1024 * 1024;
 const TMUX_SOCKET = 'bastion-bridge';
@@ -46,7 +51,7 @@ type ExecuteArgs = {
   waitMs?: number;
 };
 type Job = {
-  operation: Operation & { signature?: string; owner?: string };
+  operation: Operation;
   frame: CommandFrame;
   redactor: Redactor;
   cleaner: OutputCleaner;
@@ -96,10 +101,11 @@ export class Manager extends EventEmitter {
   readonly operations = new Map<string, Operation & { signature?: string; owner?: string }>();
   private transfers = new Map<string, TransferRecord>();
   private commandBatches = new Map<string, { token: string; autoLease: boolean }>();
-  readonly batches = new Map<string, Batch>();
-  private queues = new Map<string, Promise<unknown>>();
+  private readonly batches = new Map<string, Batch>();
+  private readonly queue = new KeyedQueue();
   private temporaryPasswords = new Map<string, string>();
   private knownSecrets = new Set<string>();
+  private readonly portalFiles: PortalFiles;
   private timer: NodeJS.Timeout;
   private disposed = false;
   private stoppingTransfers = false;
@@ -111,6 +117,7 @@ export class Manager extends EventEmitter {
   ) {
     super();
     this.runningPort = store.config().port;
+    this.portalFiles = new PortalFiles(store, hostScanner);
     for (const c of Object.values(store.credentials())) this.knownSecrets.add(c.password);
     for (const o of store.operations()) {
       if (o.status === 'running') {
@@ -179,7 +186,7 @@ export class Manager extends EventEmitter {
       accounts: s.accounts,
       connectedUsername: s.connectedUsername,
       lease: s.lease ? lease : undefined,
-      activeOperation: s.activeJob?.operation.id ?? s.activeTransfer?.record.result.transferId,
+      activeOperation: s.activeJob?.operation.id,
       transfer:
         s.transferBlocked || (transfer && s.status === 'recovering')
           ? { phase: 'recovering' }
@@ -211,16 +218,6 @@ export class Manager extends EventEmitter {
     const s = this.sessions.get(name);
     if (!s) throw new ToolError('NOT_CONNECTED', '会话尚未建立。');
     return s;
-  }
-  private async locked<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    const previous = this.queues.get(key) ?? Promise.resolve();
-    const next = previous.catch(() => {}).then(fn);
-    this.queues.set(key, next);
-    try {
-      return await next;
-    } finally {
-      if (this.queues.get(key) === next) this.queues.delete(key);
-    }
   }
   private saveBindings() {
     this.store.saveBindings(
@@ -348,6 +345,7 @@ export class Manager extends EventEmitter {
       }
     }
     this.saveBindings();
+    void this.portalFiles.probe().then(() => this.change());
   }
   private promptUser(screen: string) {
     const line = screen.trimEnd().split('\n').at(-1)!;
@@ -362,7 +360,7 @@ export class Manager extends EventEmitter {
     return prompt && (!a.username || this.promptUser(screen) === a.username);
   }
   async ensure(name: string): Promise<SessionView> {
-    return this.locked(name, async () => {
+    return this.queue.run(name, async () => {
       const a = this.asset(name);
       let s = this.sessions.get(name);
       if (s?.binding && (await this.terminal.exists(s.binding))) {
@@ -551,7 +549,7 @@ export class Manager extends EventEmitter {
   async submitCode(name: string, code: string) {
     if (!/^[A-Za-z0-9-]{3,32}$/.test(code))
       throw new ToolError('INVALID_CODE', '验证码格式不正确。');
-    return this.locked(name, async () => {
+    return this.queue.run(name, async () => {
       const s = this.session(name);
       if (s.status !== 'waiting_code' || !s.binding)
         throw new ToolError('NOT_WAITING_CODE', '当前会话没有等待验证码。');
@@ -592,14 +590,14 @@ export class Manager extends EventEmitter {
     if (!scan.fingerprints.includes(fingerprint))
       throw new ToolError('HOST_KEY_CHANGED', '主机指纹与本次确认值不符。');
     b.fingerprint = fingerprint;
-    this.store.saveConfig(c);
+    this.portalFiles.configure(this.store.saveConfig(c));
     return this.ensure(name);
   }
   async importSession(name: string, socket: string, tmuxName: string) {
     if (!identifierPattern.test(socket) || !identifierPattern.test(tmuxName))
       throw new ToolError('INVALID_SESSION', 'Invalid tmux session or socket name.');
-    return this.locked('$registry', () =>
-      this.locked(name, async () => {
+    return this.queue.run('$registry', () =>
+      this.queue.run(name, async () => {
         this.asset(name);
         if (this.sessions.get(name)?.binding)
           throw new ToolError('ALREADY_CONNECTED', '资产已有登记连接，请先关闭。');
@@ -656,7 +654,7 @@ export class Manager extends EventEmitter {
   }
   async acquire(name: string, owner: string, purpose?: string) {
     await this.ensure(name);
-    return this.locked(name, async () => {
+    return this.queue.run(name, async () => {
       const s = this.session(name);
       if (s.status !== 'ready')
         return { status: s.status, session: this.view(s), webUrl: this.webUrl(name) };
@@ -682,7 +680,7 @@ export class Manager extends EventEmitter {
     return { ...lease };
   }
   async release(name: string, token: string) {
-    return this.locked(name, async () => {
+    return this.queue.run(name, async () => {
       const s = this.session(name);
       this.checkLease(s, token);
       if (
@@ -699,7 +697,7 @@ export class Manager extends EventEmitter {
   }
   async takeover(name: string, owner: string) {
     while (true) {
-      const result = await this.locked(name, async () => {
+      const result = await this.queue.run(name, async () => {
         const s = this.session(name);
         if (!s.binding || !terminalVisible(s.status))
           throw new ToolError('NOT_READY', '该会话尚未进入可操作终端。');
@@ -720,7 +718,7 @@ export class Manager extends EventEmitter {
     if (text === '\x03' && !submit) return this.key(name, token, 'Ctrl-C');
     if (Buffer.byteLength(text) > 128 * 1024)
       throw new ToolError('INPUT_TOO_LARGE', '单次输入不能超过 128 KiB。');
-    return this.locked(name, async () => {
+    return this.queue.run(name, async () => {
       const s = this.session(name);
       const lease = this.checkLease(s, token);
       if (!s.binding || !['ready', 'needs_attention'].includes(s.status))
@@ -735,7 +733,7 @@ export class Manager extends EventEmitter {
     });
   }
   async key(name: string, token: string, key: string) {
-    return this.locked(name, async () => {
+    return this.queue.run(name, async () => {
       const s = this.session(name);
       const lease = this.checkLease(s, token);
       if (s.activeTransfer || s.transferBlocked)
@@ -748,7 +746,7 @@ export class Manager extends EventEmitter {
     });
   }
   async resize(name: string, token: string, cols: number, rows: number) {
-    return this.locked(name, async () => {
+    return this.queue.run(name, async () => {
       const s = this.session(name);
       this.checkLease(s, token, 'human');
       await this.terminal.resize(
@@ -779,7 +777,7 @@ export class Manager extends EventEmitter {
     };
   }
   async confirm(name: string) {
-    return this.locked(name, async () => {
+    return this.queue.run(name, async () => {
       const s = this.session(name);
       if (
         s.activeTransfer ||
@@ -828,7 +826,7 @@ export class Manager extends EventEmitter {
     this.change(s);
   }
   private async finish(s: Session, job: Job, code: number) {
-    await this.locked(s.asset, async () => {
+    await this.queue.run(s.asset, async () => {
       if (s.activeJob !== job || job.ending) return;
       job.ending = true;
       this.append(job, job.cleaner.push(job.redactor.flush()));
@@ -888,7 +886,7 @@ export class Manager extends EventEmitter {
     const existing = findExisting();
     if (existing) return this.wait(existing.id, args.waitMs ?? 30000, existing.token, touchLease);
     await this.ensure(args.asset);
-    const created = await this.locked(args.asset, async () => {
+    const created = await this.queue.run(args.asset, async () => {
       const s = this.session(args.asset);
       // Repeat deduplication under the session lock, including concurrent retries.
       const existing = findExisting();
@@ -1083,7 +1081,7 @@ export class Manager extends EventEmitter {
       .update(JSON.stringify([args.asset, args.commands, args.cwd, args.stopOnError !== false]))
       .digest('hex');
     await this.ensure(args.asset);
-    const created = await this.locked(args.asset, async () => {
+    const created = await this.queue.run(args.asset, async () => {
       const old = this.findRequest(args, signature, 'subshell');
       if (old) {
         return {
@@ -1229,13 +1227,7 @@ export class Manager extends EventEmitter {
   }
 
   async transfer(args: TransferArgs, owner: string, options: TransferOptions = {}) {
-    const assets = this.store.config().assets;
-    const matches = assets.filter((a) => a.ip === args.asset);
-    const named = assets.find((a) => a.name === args.asset);
-    if (!named && matches.length > 1)
-      throw new ToolError('AMBIGUOUS_ASSET', '同一 IP 有多条资产记录，请指定资产名。');
-    const configured = named ?? matches[0];
-    if (!configured) throw new ToolError('UNKNOWN_ASSET', '未找到配置的资产。');
+    const configured = findAsset(this.store.config().assets, args.asset);
     const name = configured.name;
     const signature = createHash('sha256')
       .update(
@@ -1251,7 +1243,7 @@ export class Manager extends EventEmitter {
       )
       .digest('hex');
     const startedAt = Date.now();
-    const admitted = await this.locked('$transfer:' + name, async () => {
+    const admitted = await this.queue.run('$transfer:' + name, async () => {
       options.signal?.throwIfAborted();
       if (this.disposed || this.stoppingTransfers)
         throw new ToolError('DAEMON_STOPPED', '后台已停止。');
@@ -1282,7 +1274,7 @@ export class Manager extends EventEmitter {
       const token = acquired.lease.token;
       const s = this.session(name);
       try {
-        return await this.locked(name, async () => {
+        return await this.queue.run(name, async () => {
           options.signal?.throwIfAborted();
           if (this.stoppingTransfers) throw new ToolError('DAEMON_STOPPED', '后台已停止。');
           this.checkLease(s, token, 'agent', false);
@@ -1324,7 +1316,7 @@ export class Manager extends EventEmitter {
           const controller = new AbortController();
           const activity = () => idle.refresh();
           const peer = new TransferPeer(controller.signal, activity, (text) =>
-            this.locked(name, () =>
+            this.queue.run(name, () =>
               args.direction === 'upload'
                 ? this.terminal.send(
                     this.transferBinding(s, job),
@@ -1361,7 +1353,7 @@ export class Manager extends EventEmitter {
           return { job, created: true };
         });
       } catch (error) {
-        await this.locked(name, async () => {
+        await this.queue.run(name, async () => {
           if (s.lease?.token === token) {
             s.lease = undefined;
             this.change(s);
@@ -1424,7 +1416,7 @@ export class Manager extends EventEmitter {
     let submitted = false;
     try {
       progress();
-      await this.locked(s.asset, async () => {
+      await this.queue.run(s.asset, async () => {
         const binding = this.transferBinding(s, job, false);
         s.transferScreen = this.safe(s, await this.terminal.capture(binding));
         this.transferBinding(s, job);
@@ -1445,7 +1437,7 @@ export class Manager extends EventEmitter {
           ? 'interrupted'
           : 'failed';
     } finally {
-      await this.locked(s.asset, async () => {
+      await this.queue.run(s.asset, async () => {
         if (s.activeTransfer !== job) return;
         const current = this.sessions.get(s.asset) === s;
         let idle = !submitted;
@@ -1529,7 +1521,7 @@ export class Manager extends EventEmitter {
     for (const s of this.sessions.values()) {
       const recovery = s.transferRecovery;
       if (recovery?.peer.exited) {
-        await this.locked(s.asset, async () => {
+        await this.queue.run(s.asset, async () => {
           if (
             this.disposed ||
             this.sessions.get(s.asset) !== s ||
@@ -1549,7 +1541,7 @@ export class Manager extends EventEmitter {
       }
       const expired = s.lease;
       if (!expired || expired.expiresAt > Date.now()) continue;
-      await this.locked(s.asset, async () => {
+      await this.queue.run(s.asset, async () => {
         if (s.lease?.token !== expired.token || s.lease.expiresAt > Date.now()) return;
         if (s.activeTransfer) {
           this.stopTransfer(s, 'LEASE_EXPIRED');
@@ -1568,7 +1560,7 @@ export class Manager extends EventEmitter {
     }
   }
   async close(name: string) {
-    return this.locked(name, async () => {
+    return this.queue.run(name, async () => {
       const s = this.session(name);
       if (s.inspectTimer) clearTimeout(s.inspectTimer);
       if (s.loginTimer) clearTimeout(s.loginTimer);
@@ -1606,6 +1598,9 @@ export class Manager extends EventEmitter {
       status: 'running',
       results: [],
     };
+    const last = [...this.batches.values()].at(-1);
+    this.batches.clear();
+    if (last) this.batches.set(last.id, last);
     this.batches.set(b.id, b);
     this.advanceBatches();
     return b;
@@ -1698,6 +1693,7 @@ export class Manager extends EventEmitter {
       if (s.binding && !config.assets.some((a) => a.name === s.asset))
         throw new ToolError('CONFIG_IN_USE', '删除或重命名已连接资产前，请先关闭对应连接。');
     const c = this.store.saveConfig(config);
+    this.portalFiles.configure(c);
     this.change();
     return c;
   }
@@ -1737,6 +1733,13 @@ export class Manager extends EventEmitter {
   webUrl(asset?: string) {
     return `http://127.0.0.1:${this.runningPort}${asset ? '/?asset=' + encodeURIComponent(asset) : ''}`;
   }
+  async sftp(args: SftpArgs, options: SftpOptions = {}) {
+    try {
+      return await this.portalFiles.run(args, options);
+    } finally {
+      this.change();
+    }
+  }
   state() {
     const config = this.store.config();
     const credentials = this.store.credentials();
@@ -1747,7 +1750,11 @@ export class Manager extends EventEmitter {
       credentials: Object.fromEntries(
         config.bastions.map((b) => [b.id, Boolean(credentials[b.id]?.password)]),
       ),
+      portalCredentials: Object.fromEntries(
+        config.bastions.map((b) => [b.id, Boolean(credentials[`portal:${b.id}`]?.password)]),
+      ),
       webUrl: this.webUrl(),
+      portal: this.portalFiles.state(config.bastions),
       operations: [...this.operations.values()]
         .slice(-100)
         .reverse()
@@ -1767,6 +1774,16 @@ export class Manager extends EventEmitter {
         this.temporaryPasswords.delete(args.bastion);
         this.change();
         return { saved: false };
+      case 'portal_login':
+      case 'portal_code':
+      case 'portal_logout':
+        try {
+          if (action === 'portal_login') return await this.portalFiles.login(args);
+          if (action === 'portal_code') return await this.portalFiles.submitCode(args);
+          return await this.portalFiles.logout(args);
+        } finally {
+          this.change();
+        }
       case 'list':
         return this.list();
       case 'connect':
@@ -1841,5 +1858,6 @@ export class Manager extends EventEmitter {
       this.emit('operation', id);
     }
     this.commandBatches.clear();
+    this.portalFiles.close();
   }
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import fs from 'node:fs';
-import { rpc, ensureDaemon, stopDaemon } from './client.js';
+import { rpc, ensureDaemon, stopDaemon, streamRpc } from './client.js';
 import { startServer } from './server.js';
+import { isStreamAction } from './actions.js';
 import { ToolError } from './shared.js';
 
 const help = `bastion bridge — 本机堡垒机会话工具
@@ -144,7 +145,9 @@ async function main() {
     args = v['args-file'] ? JSON.parse(fs.readFileSync(v['args-file'], 'utf8')) : {};
   } else throw new ToolError('UNKNOWN_COMMAND', '未知命令，使用 --help 查看。');
   await ensureDaemon();
-  const result = await rpc(action, args);
+  const result = isStreamAction(action)
+    ? await streamRpc(action, args, 'CLI')
+    : await rpc(action, args);
   if (command === 'start') process.stdout.write(JSON.stringify({ webUrl: result.webUrl }) + '\n');
   else
     process.stdout.write(

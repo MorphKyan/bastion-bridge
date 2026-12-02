@@ -8,6 +8,7 @@ export interface Bastion {
   port: number;
   username: string;
   fingerprint?: string;
+  portalUrl?: string;
 }
 export interface Asset {
   name: string;
@@ -34,6 +35,12 @@ export type SessionStatus =
   | 'target_closed'
   | 'disconnected'
   | 'error';
+export interface PortalState {
+  url: string;
+  username?: string;
+  status: 'logged_out' | 'awaiting_code' | 'logged_in' | 'expired';
+  message?: string;
+}
 export interface Lease {
   token: string;
   owner: string;

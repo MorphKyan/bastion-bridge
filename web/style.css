@@ -610,6 +610,49 @@ h1 {
   align-items: center;
   gap: 6px;
 }
+.portal-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 1px solid #d8e1e7;
+  border-radius: 999px;
+  background: white;
+  color: #6c818e;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.portal-status:hover {
+  background: #eef5f5;
+}
+.portal-status.awaiting_code {
+  color: #9a6a1e;
+  border-color: #ecd9b5;
+  background: #fdf6e9;
+}
+.portal-status.awaiting_code .dot {
+  background: #db9b35;
+}
+.portal-status.expired {
+  color: #a74949;
+  border-color: #eed3d1;
+  background: #fbf0ef;
+}
+.portal-status.expired .dot {
+  background: #c66c65;
+}
+.portal-status.logged_in {
+  color: #17665d;
+  border-color: #c9e3da;
+  background: #eef8f5;
+}
+.portal-hint {
+  color: #17665d;
+}
+.portal-message {
+  color: #a74949;
+}
 .asset-count {
   display: inline-block;
   margin-left: 6px;
@@ -635,6 +678,14 @@ button:focus-visible,
 select:focus-visible {
   outline: 2px solid #88bcb1;
   outline-offset: 2px;
+}
+@media (max-width: 560px) {
+  .portal-status {
+    padding: 5px 7px;
+  }
+  .portal-status .portal-label {
+    display: none;
+  }
 }
 @media (max-width: 400px) {
   header {
