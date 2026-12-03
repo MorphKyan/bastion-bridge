@@ -13,7 +13,6 @@ export function registerWebTerminal(app: FastifyInstance, manager: Manager) {
     let awaitingPong = false;
     const initial = manager.list().find((s) => s.asset === asset);
     let wasVisible = terminalVisible(initial?.status);
-    let wasTransferring = Boolean(initial?.transfer);
     const send = (value: unknown) => {
       if (socket.readyState === 1) socket.send(JSON.stringify(value));
     };
@@ -32,12 +31,10 @@ export function registerWebTerminal(app: FastifyInstance, manager: Manager) {
     const stateChanged = (session?: SessionView) => {
       if (session?.asset !== asset) return;
       const nowVisible = terminalVisible(session.status);
-      const transferring = Boolean(session.transfer);
-      if (nowVisible !== wasVisible || (wasTransferring && !transferring)) {
+      if (nowVisible !== wasVisible) {
         void sendSnapshot().catch(() => {});
       }
       wasVisible = nowVisible;
-      wasTransferring = transferring;
     };
     manager.on('change', stateChanged);
     void sendSnapshot().catch(() => {});

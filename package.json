@@ -11,7 +11,7 @@
   "scripts": {
     "dev": "tsx src/cli.ts serve",
     "web:dev": "vite --host 127.0.0.1",
-    "build": "tsc -p tsconfig.server.json && cp src/core/transfer-launcher.py src/core/transfer-worker.py dist/core/ && vite build",
+    "build": "tsc -p tsconfig.server.json && vite build",
     "check": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json",
     "format": "prettier --write src web test *.ts *.json README.md AGENTS.md",
     "test": "node --import tsx --test test/*.test.ts",

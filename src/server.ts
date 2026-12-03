@@ -125,14 +125,7 @@ export async function startServer(store = new Store()) {
           signal: controller.signal,
           progress: (progress: unknown) => send({ progress }),
         };
-        const result =
-          action === 'file_transfer'
-            ? await manager.transfer(
-                actions.file_transfer.parse(body.args),
-                typeof body.owner === 'string' ? body.owner.slice(0, 100) : 'Agent',
-                options,
-              )
-            : await manager.sftp(actions.sftp.parse(body.args), options);
+        const result = await manager.sftp(actions.sftp.parse(body.args), options);
         send({ ok: true, result });
       } catch (error) {
         send(errorResult(error));
@@ -244,7 +237,6 @@ export async function startServer(store = new Store()) {
     closing = true;
     clearInterval(keepalive);
     if (broadcastTimer) clearTimeout(broadcastTimer);
-    await manager.stopTransfers();
     manager.dispose();
     for (const res of clients) res.end();
     clients.clear();

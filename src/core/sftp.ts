@@ -249,7 +249,7 @@ export class SftpClient {
       throw new ToolError('LOCAL_FILE_MISSING', '本地文件不存在或不是普通文件。');
     assertBatchPath(local, 'localPath');
     assertBatchPath(remote, 'remotePath');
-    // shortcut: OpenSSH put lacks exclusive create; use terminal transfer when atomic no-clobber is required.
+    // shortcut: OpenSSH put lacks exclusive create; replace it if atomic no-clobber is required.
     const target = await this.find(remote, options);
     if (target && !overwrite)
       throw new ToolError('SFTP_EXISTS', '远端文件已存在；如确需覆盖请传 overwrite=true。');

@@ -7,7 +7,6 @@ import { randomUUID } from 'node:crypto';
 import { actions, agentActions, isStreamAction } from './actions.js';
 import { ensureDaemon, rpc, streamRpc } from './client.js';
 import { ToolError } from './shared.js';
-import type { TransferResult } from './core/transfer.js';
 import type { SftpProgress } from './core/sftp.js';
 
 const server = new McpServer({ name: 'bastion-bridge', version: '0.1.0' });
@@ -41,14 +40,13 @@ for (const [name, description] of Object.entries(agentActions)) {
         const progress =
           token === undefined
             ? undefined
-            : (value: TransferResult | SftpProgress) => {
+            : (value: SftpProgress) => {
                 void extra
                   .sendNotification({
                     method: 'notifications/progress',
                     params: {
                       progressToken: token,
-                      progress:
-                        'confirmedBytes' in value ? value.confirmedBytes : value.transferredBytes,
+                      progress: value.transferredBytes,
                       total: value.totalBytes ?? undefined,
                       message: JSON.stringify(value),
                     },

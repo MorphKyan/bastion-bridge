@@ -4,7 +4,6 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { transferTotalMs, type TransferResult } from './core/transfer.js';
 import type { SftpProgress } from './core/sftp.js';
 import { Store } from './core/store.js';
 import { ToolError } from './shared.js';
@@ -47,10 +46,10 @@ export function rpc(
 }
 interface StreamOptions {
   signal?: AbortSignal;
-  progress?: (value: TransferResult | SftpProgress) => void;
+  progress?: (value: SftpProgress) => void;
 }
 export function streamRpc(
-  action: 'file_transfer' | 'sftp',
+  action: 'sftp',
   args: unknown,
   owner: string,
   options: StreamOptions = {},
@@ -92,9 +91,7 @@ export function streamRpc(
       },
     );
     req.on('error', reject);
-    req.setTimeout(action === 'file_transfer' ? transferTotalMs + 15_000 : 600_000, () =>
-      req.destroy(),
-    );
+    req.setTimeout(600_000, () => req.destroy());
     req.end(JSON.stringify({ action, args, owner }));
   });
 }

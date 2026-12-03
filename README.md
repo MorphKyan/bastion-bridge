@@ -74,20 +74,9 @@ node dist/cli.js renew example-asset --lease LEASE_TOKEN
 }
 ```
 
-工具：`list`、`acquire`、`exec`、`renew`、`release`、`send`、`read`、`key`、`operation_wait`、`operation_read`、`subshell_exec`、`subshell_batch`、`file_transfer`、`sftp`。需要验证码时返回状态和网页地址。升级后重启后台及 MCP 客户端刷新接口；后台停止保留 SSH，未完成操作标为未知，旧令牌失效。网络断开或本机重启后需重新登录。
+工具：`list`、`acquire`、`exec`、`renew`、`release`、`send`、`read`、`key`、`operation_wait`、`operation_read`、`subshell_exec`、`subshell_batch`、`sftp`。需要验证码时返回状态和网页地址。升级后重启后台及 MCP 客户端刷新接口；后台停止保留 SSH，未完成操作标为未知，旧令牌失效。网络断开或本机重启后需重新登录。
 
 `list` 返回每个配置资产的名称（`asset`）、IP（`ip`）、登录状态和占用信息；尚未连接的资产也包含 IP。
-
-### MCP 文件传输
-
-`file_transfer` 自动占用并释放资产终端。传入 `asset`（配置 IP 或资产名）、`direction`（`upload` 或 `download`）、`localPath`、`remotePath`。两端路径必须是完整的绝对文件路径，源必须是普通文件。两端需有 Python 3，远端 helper 按版本安装在账号私有目录 `~/.aiterm-transfer/`。
-
-调用等待终态，并返回 `transferId`、`status`、`confirmedBytes`、`checkpointBytes`、`totalBytes`、`sha256`、`elapsedMs` 和 `targetPath`。启用 MCP 进度通知可提前取得 `transferId`。客户端调用上限设为至少 10 分钟。服务端无进展超时为 60 秒，总时限为 9 分钟。上传每块最多 45 KiB，通过与单行命令相同的终端提交路径发送一行 Base64，由远端 Bash 解码后逐块校验 SHA-256。上传需要 Bash 和 `base64`。下载每批 1 MiB。
-
-- 同一调用重试使用同一个可选 `requestId`，可以查询该传输的最新状态。收到 `interrupted` 或 `unknown` 后，使用原路径和 `resumeTransferId` 开始恢复。可为该次恢复使用新的 `requestId`。
-- 接收端每 4 MiB 及最后一段保存一个检查点。恢复从 `resumedFrom` 继续。收到 `unknown` 时，恢复会先检查原 ID 对应的提交记录。目标已经提交时返回原文件的结果。
-- 接收端使用目标目录内的 `.part` 文件和私有记录。校验完成后原子发布，已存在的目标会被拒绝。目标模式为 `0600 | (源模式 & 0111)`。
-- 终端下方的状态栏显示正在上传、正在下载或正在等待 Shell 恢复。获得总大小后显示已确认字节数和总大小。网页接管先取消传输，再等待对应的退出帧和 Shell 提示符。
 
 ### MCP 门户 SFTP
 
@@ -105,7 +94,7 @@ SFTP 复用终端已确认的主机指纹：连接前用 `ssh-keyscan` 扫描门
 
 ## 代码结构
 
-- `src/core/manager.ts` 管理 tmux 会话、占用、命令回执和终端传输。
+- `src/core/manager.ts` 管理 tmux 会话、占用和命令回执。
 - `src/core/portal-files.ts` 管理门户登录和 SFTP 会话，门户协议和 OpenSSH 进程分别在 `portal.ts` 和 `sftp.ts`。
 - `src/server.ts` 提供本机 HTTP 和 Unix socket 服务。CLI 与 MCP 共用 `src/client.ts`，网页终端 WebSocket 在 `src/web-terminal.ts`。
 - `web/` 按终端、命令面板、门户对话框和配置表单组织界面。

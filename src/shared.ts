@@ -57,9 +57,6 @@ export interface SessionView {
   connectedUsername?: string;
   lease?: Omit<Lease, 'token'>;
   activeOperation?: string;
-  transfer?:
-    | { phase: 'upload' | 'download'; confirmedBytes: number; totalBytes: number | null }
-    | { phase: 'recovering' };
   fingerprint?: string;
 }
 export interface Binding {

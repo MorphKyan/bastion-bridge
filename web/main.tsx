@@ -106,14 +106,13 @@ function App() {
     };
   }, [tokens, leaseSeconds]);
   const current = state?.sessions.find((s) => s.asset === asset);
-  const transfer = current?.transfer;
   const configAsset = state?.config.assets.find((a) => a.name === asset);
   const bastion = state?.config.bastions.find((b) => b.id === configAsset?.bastion);
   const portalBastion = state?.config.bastions.find(
     (b) => b.id === (configAsset?.bastion ?? state?.config.bastions[0]?.id),
   );
   const portal = portalBastion ? state?.portal?.[portalBastion.id] : undefined;
-  const token = transfer ? undefined : tokens[asset];
+  const token = tokens[asset];
   async function perform<T>(fn: () => Promise<T>) {
     setBusy(true);
     setNotice('');
@@ -454,29 +453,12 @@ function App() {
               />
             )}
           </div>
-          {transfer && (
-            <div className="transfer-status" role="status">
-              <span>
-                {transfer.phase === 'upload'
-                  ? '正在上传'
-                  : transfer.phase === 'download'
-                    ? '正在下载'
-                    : '正在等待 Shell 恢复'}
-              </span>
-              {transfer.phase !== 'recovering' && transfer.totalBytes !== null && (
-                <span>
-                  {transfer.confirmedBytes.toLocaleString()} /{' '}
-                  {transfer.totalBytes.toLocaleString()} 字节
-                </span>
-              )}
-            </div>
-          )}
           <div className="terminal-footer">
             <span>
               {current?.lease
                 ? `占用到期 ${new Date(current.lease.expiresAt).toLocaleTimeString()}`
                 : '当前无占用'}
-              {current?.activeOperation && !transfer ? ' · 命令运行中' : ''}
+              {current?.activeOperation ? ' · 命令运行中' : ''}
             </span>
             <div>
               <button
@@ -497,7 +479,6 @@ function App() {
           <CommandPanel
             asset={asset}
             ready={current?.status === 'ready'}
-            transferring={Boolean(transfer)}
             token={token}
             busy={busy}
             operations={state.operations}

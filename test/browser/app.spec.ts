@@ -298,69 +298,6 @@ test('compact header and workspace fill wide and narrow viewports', async ({ pag
   }
 });
 
-test('transfer status survives refresh and asset switching and clears when the Shell returns', async ({
-  page,
-}) => {
-  const f = await localShell('demo', 8767);
-  const config = f.store.config();
-  config.assets.push({ ...config.assets[0], name: 'idle', ip: '127.0.0.2' });
-  f.store.saveConfig(config);
-  const controller = new AbortController();
-  const server = await startServer(f.store);
-  let transfer: Promise<unknown> | undefined;
-  let exit: string | undefined;
-  try {
-    await server.manager.importSession('demo', f.socket, 'fixture');
-    const bridge = server.manager.sessions.get('demo')!.bridge!;
-    const emit = bridge.emit.bind(bridge);
-    bridge.emit = (event, ...items) => {
-      const text = String(items[0]);
-      if (event === 'data' && text.includes('"type":"ack","offset":92160')) return true;
-      if (event === 'data' && text.includes('"type":"exit"')) {
-        exit = text;
-        return true;
-      }
-      return emit(event, ...items);
-    };
-    const localPath = path.join(f.root, 'source');
-    const remotePath = path.join(f.root, 'target');
-    fs.writeFileSync(localPath, Buffer.alloc(100 * 1024, 42));
-    transfer = server.manager.transfer(
-      { asset: 'demo', direction: 'upload', localPath, remotePath },
-      'test',
-      {
-        signal: controller.signal,
-      },
-    );
-    await page.goto('http://127.0.0.1:8767/');
-    const status = page.locator('.transfer-status');
-    await expect(status).toContainText('正在上传');
-    await expect(status).toContainText('46,080 / 102,400 字节');
-    await expect(page.getByLabel('命令', { exact: true })).toHaveAttribute('readonly', '');
-    await page.reload();
-    await expect(status).toContainText('46,080 / 102,400 字节');
-    await expect(page.getByTestId('terminal')).not.toContainText('46,080');
-    await page.locator('.asset-body').filter({ hasText: 'idle' }).click();
-    await expect(status).toHaveCount(0);
-    await page.locator('.asset-body').filter({ hasText: 'demo' }).click();
-    await expect(status).toContainText('正在上传');
-    controller.abort();
-    await expect(status).toContainText('正在等待 Shell 恢复');
-    await expect(page.getByLabel('命令', { exact: true })).toHaveAttribute('readonly', '');
-    await expect.poll(() => exit).toContain('"type":"exit"');
-    emit('data', exit);
-    await transfer;
-    await expect(status).toHaveCount(0);
-    await expect(page.getByTestId('terminal')).toContainText('[tester@local ~]$');
-    await expect(page.getByLabel('命令', { exact: true })).toBeEditable();
-  } finally {
-    controller.abort();
-    await transfer?.catch(() => {});
-    await server.close();
-    await f.cleanup();
-  }
-});
-
 test('portal status opens the login form without exposing a saved password', async ({ page }) => {
   await page.goto('/');
   const chip = page.locator('header').getByRole('button', { name: '门户未登录' });
