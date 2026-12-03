@@ -1802,7 +1802,11 @@ export class Manager extends EventEmitter {
       case 'username':
         return this.selectUsername(args.asset, args.username);
       case 'acquire':
-        return this.acquire(args.asset, owner, args.purpose);
+        return this.acquire(
+          findAsset(this.store.config().assets, args.asset).name,
+          owner,
+          args.purpose,
+        );
       case 'renew':
         return this.renew(args.asset, args.leaseToken);
       case 'release':

@@ -11,8 +11,8 @@
 
 ## Asset access
 
-- Use this project's `bastion-bridge` CLI / MCP for Qizhi assets listed in the local private configuration. Select by configured IP and retain one persistent managed session per asset.
-- Use `acquire → exec → release` with the current lease token. Enter passwords and verification codes through the web interface or private files as documented in README.md.
+- Use this project's `bastion-bridge` CLI / MCP for Qizhi assets listed in the local private configuration. Provide the configured asset name or IPv4 to `acquire`. Use the asset name if multiple records share an IPv4. Retain one persistent managed session per asset, keyed by its configured name.
+- Use `acquire → exec → release`. For `exec`, `release`, and other calls that use the lease, pass the returned `session.asset` and current `lease.token`. Enter passwords and verification codes through the web interface or private files as documented in README.md.
 - All other servers continue to use their existing direct-SSH connections. Preserve `/root/.ssh/config`, SSH keys, host records, and the `qizhi-bastion` alias.
 - Keep the project's configuration/state and managed sessions, OpenSSH, and shared tmux installation.
 

@@ -13,7 +13,8 @@ const help = `bastion bridge — 本机堡垒机会话工具
   bastion-bridge subshell-exec ASSET 'COMMAND' [--cwd DIR] [--lease TOKEN] [--request-id ID]
   bastion-bridge subshell-batch ASSET --commands-file FILE [--lease TOKEN] [--request-id ID]
   bastion-bridge list
-  bastion-bridge acquire | connect | reconnect | takeover | release | renew | close | confirm ASSET [--lease TOKEN]
+  bastion-bridge acquire ASSET_NAME_OR_IPV4
+  bastion-bridge connect | reconnect | takeover | release | renew | close | confirm ASSET [--lease TOKEN]
   bastion-bridge send ASSET 'TEXT' --lease TOKEN [--submit]
   bastion-bridge key ASSET Ctrl-C --lease TOKEN
   bastion-bridge read ASSET --lease TOKEN [--cursor N]

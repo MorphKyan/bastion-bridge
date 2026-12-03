@@ -237,9 +237,14 @@ test(
     assert.equal(missing.isError, true);
     const occupied = await client.callTool({
       name: 'acquire',
-      arguments: { asset: 'local-test', purpose: '  查看服务日志  ' },
+      arguments: { asset: '127.0.0.1', purpose: '  查看服务日志  ' },
     });
-    const leaseToken = (occupied.structuredContent as any).result.lease.token;
+    const { session, lease } = (occupied.structuredContent as any).result;
+    assert.equal(session.asset, 'local-test');
+    const leaseToken = lease.token;
+    await assert.rejects(() => rpc('acquire', { asset: session.asset }, 'CLI-test', f.store), {
+      code: 'SESSION_BUSY',
+    });
     const occupiedState = await (await fetch(url + '/api/state')).json();
     assert.equal(occupiedState.sessions[0].lease.purpose, '查看服务日志');
     assert.equal(occupiedState.sessions[0].lease.token, undefined);
@@ -265,7 +270,7 @@ test(
     await client.callTool({ name: 'release', arguments: { asset: 'local-test', leaseToken } });
     assert.equal((await rpc('list', {}, 'CLI-test', f.store))[0].lease, undefined);
     const runCli = (...args: string[]) => cli(f.root, ...args);
-    const cliLease = (await runCli('acquire', 'local-test')).lease.token;
+    const cliLease = (await runCli('acquire', '127.0.0.1')).lease.token;
     assert.equal(
       (await runCli('exec', 'local-test', 'CLI_LOCAL=cli', '--lease', cliLease)).executionMode,
       'session',
@@ -301,5 +306,14 @@ test(
       'subshell',
     );
     assert.equal((await runCli('list'))[0].lease, undefined);
+    config.assets.push({
+      ...config.assets[0],
+      name: 'second-local-test',
+      username: 'other-tester',
+    });
+    f.store.saveConfig(config);
+    await assert.rejects(() => rpc('acquire', { asset: '127.0.0.1' }, 'CLI-test', f.store), {
+      code: 'AMBIGUOUS_ASSET',
+    });
   },
 );

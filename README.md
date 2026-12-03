@@ -14,7 +14,7 @@ node dist/cli.js start
 
 打开 **http://127.0.0.1:8765**。网页仅监听本机，无登录或访问令牌，并校验请求来源。`serve` 前台启动，`stop` 停止后台并保留 SSH；CLI / MCP 也会自动启动后台。启动失败时检查私有状态目录的 `daemon.log`。安装命令入口后可用 `bastion-bridge` 代替 `node dist/cli.js`。
 
-首次启动生成空配置。可在顶部“系统配置”中管理堡垒机和后台设置，在左侧“添加资产”或每项资产右侧“配置”中添加、编辑或删除服务器，修改 IP、账号及所属堡垒机等字段；保存后自动刷新列表。已连接服务器的连接参数可直接保存，供下次连接使用；删除或重命名已连接服务器前须先关闭对应连接，网页端口修改后须重启后台。也可参照 [config.example.json](config.example.json) 在私有配置中填写堡垒机和资产，按 IP 选择目标；示例不会自动加载，也不要覆盖已有配置。
+首次启动生成空配置。可在顶部“系统配置”中管理堡垒机和后台设置，在左侧“添加资产”或每项资产右侧“配置”中添加、编辑或删除服务器，修改 IP、账号及所属堡垒机等字段；保存后自动刷新列表。已连接服务器的连接参数可直接保存，供下次连接使用；删除或重命名已连接服务器前须先关闭对应连接，网页端口修改后须重启后台。也可参照 [config.example.json](config.example.json) 在私有配置中填写堡垒机和资产。示例不会自动加载，也不要覆盖已有配置。
 
 | 内容                     | 默认位置                                   |
 | ------------------------ | ------------------------------------------ |
@@ -38,10 +38,10 @@ node dist/cli.js start
 
 ## Agent：CLI / MCP
 
-默认流程为 `acquire → exec → release`。保存 `acquire` 返回的 `lease.token`，每次写入传入当前令牌：
+默认流程为 `acquire → exec → release`。CLI 和 MCP 的 `acquire` 均接受配置中的资产名或 IPv4。若同一个 IPv4 对应多个资产，请使用资产名。两种输入都按配置中的资产名复用会话。调用 `exec`、`release` 等租约相关操作时，传入 `acquire` 返回的 `session.asset` 和当前 `lease.token`。
 
 ```bash
-node dist/cli.js acquire example-asset
+node dist/cli.js acquire 192.0.2.20 # 假设该地址对应配置中的 example-asset
 node dist/cli.js exec example-asset 'cd /path/to/app' --lease LEASE_TOKEN --request-id UNIQUE_ID_1
 node dist/cli.js exec example-asset 'pwd' --lease LEASE_TOKEN --request-id UNIQUE_ID_2
 node dist/cli.js release example-asset --lease LEASE_TOKEN
